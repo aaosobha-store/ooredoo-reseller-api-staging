@@ -91,7 +91,7 @@ server.listen(Number(process.env.PORT || 10000), '0.0.0.0');
     await pg.query("INSERT INTO pos_operations(cashier_id,operation_id,kind,fingerprint) VALUES($1,$2,'ussd','synthetic-render-rehearsal')",[cashier.id,randomUUID()]);
     return one(pg,"SELECT (SELECT COUNT(*)::int FROM pgmigrations) AS migrations, (SELECT COALESCE(SUM(quantity),0)::int FROM stock_balances WHERE store_id=$1) AS units, (SELECT COUNT(*)::int FROM stock_movements WHERE movement_type='opening_balance') AS opening",[store]);
   });
-  assert.deepEqual(upgraded,{ migrations:15, units:11, opening:1 });
+  assert.deepEqual(upgraded,{ migrations:16, units:11, opening:1 });
   const start = Date.now();
   restore(pre,'ooredoo_staging_pre_restore');
   const rolledBack = await withDb('ooredoo_staging_pre_restore', pg=>one(pg,"SELECT (SELECT count(*)::int FROM pgmigrations) AS migrations, (SELECT stock_quantity FROM products WHERE name='Synthetic cable') AS units, to_regclass('public.stock_movements') IS NULL AS legacy"));
@@ -121,4 +121,3 @@ server.listen(Number(process.env.PORT || 10000), '0.0.0.0');
   console.error('Rehearsal stopped: ' + (error.code || error.message).replace(/[\x00-\x1f]/g,' ').slice(0,180));
   server.close(() => { process.exitCode = 1; });
 });
-

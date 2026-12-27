@@ -4,7 +4,7 @@ const bcrypt   = require('bcryptjs');
 const db       = require('../config/db');
 const env      = require('../config/env');
 const AppError = require('../utils/AppError');
-const { asyncHandler, sendSuccess, sendCreated } = require('../utils/asyncHandler');
+const { asyncHandler, sendSuccess } = require('../utils/asyncHandler');
 const { audit } = require('../utils/audit');
 const { normalizePhone } = require('../utils/mfa');
 const { ensurePayrollSchema } = require('./advancesController');
@@ -18,7 +18,7 @@ const mapUniqueViolation = (err) => {
   throw err;
 };
 const {
-  requireFields, parseId, parseString, parsePagination
+  parseId, parseString, parsePagination
 } = require('../utils/validators');
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -34,7 +34,9 @@ const listUsers = asyncHandler(async (req, res) => {
 
   if (req.user.role === 'admin') {
     sql = `
-      SELECT u.id, u.username, u.full_name, u.role, u.is_active,
+      SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.is_superuser,
+             COALESCE((SELECT json_agg(json_build_object('id',st.id,'name',st.name,'role',m.role) ORDER BY st.name)
+               FROM user_store_memberships m JOIN stores st ON st.id=m.store_id WHERE m.user_id=u.id),'[]'::json) AS memberships,
              u.store_id, s.name AS store_name, u.created_at,
              u.phone, (u.totp_enabled_at IS NOT NULL) AS totp_enrolled,
              u.mfa_sms_required, u.mfa_totp_required,
@@ -91,70 +93,6 @@ const getUser = asyncHandler(async (req, res) => {
   sendSuccess(res, rows[0]);
 });
 
-// ─── POST /api/users  (admin only) ──────────────────────────────────────────
-
-const createUser = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
-  const { username, password, full_name, role, store_id, phone } = req.body;
-  requireFields(req.body, ['username', 'password', 'full_name', 'role']);
-  const safePhone = String(phone || '').trim() ? normalizePhone(phone) : null;
-  const smsRequired  = req.body.mfa_sms_required === true;
-  const totpRequired = req.body.mfa_totp_required === true;
-  if (smsRequired && !safePhone) {
-    throw AppError.badRequest('A phone number is required when SMS verification is on.', 'VALIDATION_ERROR');
-  }
-
-  const safeUsername = parseString(username, 'username', 50).toLowerCase();
-  const safeFullName = parseString(full_name, 'full_name', 100);
-  const safeRole     = ['admin', 'cashier'].includes(role) ? role : null;
-  if (!safeRole) throw AppError.badRequest('role must be "admin" or "cashier".', 'VALIDATION_ERROR');
-
-  if (safeRole === 'cashier' && !store_id) {
-    throw AppError.badRequest('store_id is required for cashier accounts.', 'VALIDATION_ERROR');
-  }
-
-  const workStart = req.body.work_start_time && TIME_RE.test(String(req.body.work_start_time).trim())
-    ? String(req.body.work_start_time).trim()
-    : '08:00';
-  const workEnd = req.body.work_end_time && TIME_RE.test(String(req.body.work_end_time).trim())
-    ? String(req.body.work_end_time).trim()
-    : '15:00';
-  const daysOff = Array.isArray(req.body.days_off)
-    ? req.body.days_off.map((x) => String(x).trim()).filter((x) => /^[0-6]$/.test(x)).join(',')
-    : String(req.body.days_off || '').split(',').map((x) => x.trim()).filter((x) => /^[0-6]$/.test(x)).join(',');
-
-  // Validate store exists
-  if (store_id) {
-    const { rows: storeRows } = await db.query(
-      'SELECT id FROM stores WHERE id = $1 AND is_active = TRUE', [store_id]
-    );
-    if (!storeRows[0]) throw AppError.badRequest('Invalid store_id.', 'VALIDATION_ERROR');
-  }
-
-  const passwordHash = await bcrypt.hash(password, env.BCRYPT_ROUNDS);
-
-  const { rows } = await db.query(
-    `INSERT INTO users (username, password_hash, full_name, role, store_id, phone,
-                        mfa_sms_required, mfa_totp_required, work_start_time, work_end_time, days_off)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-     RETURNING id, username, full_name, role, store_id, is_active, phone,
-               mfa_sms_required, mfa_totp_required, work_start_time, work_end_time, days_off, created_at`,
-    [safeUsername, passwordHash, safeFullName, safeRole, store_id || null, safePhone,
-     smsRequired, totpRequired, workStart, workEnd, daysOff]
-  ).catch(mapUniqueViolation);
-
-  audit({
-    userId:     req.user.id,
-    action:     'INSERT',
-    table:      'users',
-    recordId:   rows[0].id,
-    newValues:  { username: safeUsername, role: safeRole, store_id, phone: safePhone, mfa_sms_required: smsRequired, mfa_totp_required: totpRequired, work_start_time: workStart, work_end_time: workEnd },
-    ip:         req.clientIp,
-  });
-
-  sendCreated(res, rows[0], 'User created successfully.');
-});
-
 // ─── PATCH /api/users/:id  (admin only) ─────────────────────────────────────
 
 const updateUser = asyncHandler(async (req, res) => {
@@ -179,9 +117,7 @@ const updateUser = asyncHandler(async (req, res) => {
   if (req.body.is_active !== undefined) {
     updates.is_active = Boolean(req.body.is_active);
   }
-  if (req.body.store_id !== undefined) {
-    updates.store_id = req.body.store_id ? parseInt(req.body.store_id, 10) : null;
-  }
+  if (req.body.store_id !== undefined) throw AppError.badRequest('Change store access through memberships.');
   if (req.body.phone !== undefined) {
     const newPhone = String(req.body.phone || '').trim() ? normalizePhone(req.body.phone) : null;
     if (newPhone !== prev.phone) {
@@ -209,6 +145,10 @@ const updateUser = asyncHandler(async (req, res) => {
 
   if (req.body.mfa_sms_required !== undefined)  updates.mfa_sms_required  = req.body.mfa_sms_required === true;
   if (req.body.mfa_totp_required !== undefined) updates.mfa_totp_required = req.body.mfa_totp_required === true;
+  if (updates.mfa_totp_required === false && (prev.is_superuser || prev.role === 'admin' ||
+      (await db.query("SELECT 1 FROM user_store_memberships WHERE user_id=$1 AND role='admin'",[id])).rowCount)) {
+    throw AppError.badRequest('Administrators require authenticator verification.');
+  }
 
   // SMS verification can't be on for a user without a phone number
   const finalPhone = 'phone' in updates ? updates.phone : prev.phone;
@@ -389,4 +329,4 @@ const resetMfa = asyncHandler(async (req, res) => {
   sendSuccess(res, null, 200, `Authenticator reset for "${rows[0].username}". They will set it up again at next login.`);
 });
 
-module.exports = { listUsers, getUser, createUser, updateUser, deleteUser, restoreUser, permanentDeleteUser, resetMfa };
+module.exports = { listUsers, getUser, updateUser, deleteUser, restoreUser, permanentDeleteUser, resetMfa };

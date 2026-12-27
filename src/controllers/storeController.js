@@ -44,6 +44,9 @@ const setMembership = asyncHandler(async (req, res) => {
     await client.query('UPDATE users SET membership_version=membership_version+1 WHERE id=$1', [userId]);
     await client.query('UPDATE refresh_tokens SET is_revoked=TRUE, revoked_at=NOW() WHERE user_id=$1 AND NOT is_revoked', [userId]);
     await client.query('UPDATE auth_challenges SET consumed_at=NOW() WHERE user_id=$1 AND consumed_at IS NULL', [userId]);
+    await client.query(`INSERT INTO audit_logs(user_id,action,table_name,record_id,store_id,description)
+      VALUES($1,'UPDATE','user_store_memberships',$2,$3,$4)`,
+    [req.user.id,userId,storeId,role ? 'Assigned store membership: ' + role : 'Removed store membership']);
   });
   sendSuccess(res, { userId, storeId, role });
 });

@@ -18,7 +18,6 @@ router.get('/:id', usersController.getUser);
 
 // ─── Admin-Only Routes ───────────────────────────────────────────────────────
 // Only users with the 'admin' role can create, update, or deactivate accounts.
-router.post('/', authorize('admin'), usersController.createUser);
 router.patch('/:id', authorize('admin'), usersController.updateUser);
 router.delete('/:id', authorize('admin'), usersController.deleteUser);
 router.post('/:id/restore', authorize('admin'), usersController.restoreUser);

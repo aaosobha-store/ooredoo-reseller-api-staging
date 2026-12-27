@@ -78,6 +78,44 @@ before(async () => {
 });
 after(async () => { confirm.resolve(); await Promise.all([db.pool.end(),fixtures.end()]); });
 
+test('store onboarding and cashier accounts follow the administrative hierarchy', async () => {
+  const name = 'Onboarding ' + tag;
+  const adminPhone = '+2135' + String(parseInt(tag,16) % 1e8).padStart(8,'0');
+  const details = { name, ahla_phone:'+213550000010', ahla_password:'synthetic Ahla password', ahla_pin:'0123',
+    admin:{username:'new-admin-'+tag,full_name:'New Admin',phone:adminPhone,password} };
+  await call(storeAdmin,'post','/stores/onboard').send(details).expect(403);
+  await call(cashier,'post','/stores/onboard').send(details).expect(403);
+  await request(app).post('/api/stores/onboard').send(details).expect(401);
+  await call(admin,'post','/users').send(details.admin).expect(404);
+  const created = await call(admin,'post','/stores/onboard').send(details).expect(201);
+  assert.ok(!JSON.stringify(created.body).includes(details.ahla_password));
+  assert.ok(!JSON.stringify(created.body).includes(details.ahla_phone));
+  const { store, admin:initial } = created.body.data;
+  const row = await one('SELECT is_superuser,mfa_totp_required FROM users WHERE id=$1',[initial.id]);
+  assert.deepEqual(row,{is_superuser:false,mfa_totp_required:true});
+  await call(admin,'post','/stores/onboard').send({...details,name:'Rollback '+tag}).expect(409);
+  assert.equal(await one('SELECT id FROM stores WHERE name=$1',['Rollback '+tag]),undefined);
+  await call(admin,'get','/stores/overview').expect(400);
+  const global = await call(admin,'get','/stores/overview?scope=all').expect(200);
+  assert.ok(global.body.data.some(r=>r.id===store.id && r.ahla_configured));
+  await call(cashier,'get','/stores/overview').expect(403);
+  await call(storeAdmin,'get','/stores/overview').set('X-Store-Id',String(store.id)).expect(403);
+  const local = await call(storeAdmin,'get','/stores/overview').expect(200);
+  assert.deepEqual(local.body.data.map(r=>r.id),[storeAdmin.store_id]);
+  await call(cashier,'get','/stores/staff').expect(403);
+  await call(storeAdmin,'patch','/stores/staff/'+cashier.id).send({password}).expect(404);
+  const result = await call(storeAdmin,'post','/stores/staff').send({
+    username:'new-cashier-'+tag,full_name:'New Cashier',phone:'+2136'+adminPhone.slice(-8),password,
+    role:'admin',store_id:store.id,is_superuser:true,
+  }).expect(201);
+  const membership = await one('SELECT store_id,role FROM user_store_memberships WHERE user_id=$1',[result.body.data.id]);
+  assert.deepEqual(membership,{store_id:storeAdmin.store_id,role:'cashier'});
+  await call(storeAdmin,'patch','/stores/staff/'+result.body.data.id).send({is_active:false}).expect(200);
+  const audits = await call(storeAdmin,'get','/stores/audit').expect(200);
+  assert.ok(audits.body.data.some(r=>r.description==='Created cashier'));
+  assert.ok(!audits.body.data.some(r=>r.description==='Created initial Store Admin'));
+});
+
 test('customers, loyalty rules and linked checkout stay within the selected store', async () => {
   const buyer = await actor('customer-buyer','cashier',cashier.store_id);
   const register = await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[buyer.id,buyer.store_id]);
