@@ -72,7 +72,11 @@ function publicReply(reply, handle, credentials, pinStep) {
 
 function createDispatcher(provider = liveProvider) {
   const lines = new Map();
-  return async function prepare(user, body) {
+  function expireLines() {
+    const now = Date.now();
+    for (const [phone, state] of lines) if (!state.inFlight && state.expires <= now) lines.delete(phone);
+  }
+  async function prepare(user, body) {
     if (!user.storeId || user.role !== 'cashier') throw AppError.forbidden('An active cashier store is required.');
     const payload = validate(body);
     const { rows: [row] } = await db.query('SELECT ahla_credentials_enc FROM stores WHERE id=$1 AND is_active', [user.storeId]);
@@ -83,7 +87,7 @@ function createDispatcher(provider = liveProvider) {
 
     return async () => {
       const now = Date.now();
-      for (const [phone, state] of lines) if (!state.inFlight && state.expires <= now) lines.delete(phone);
+      expireLines();
       const prior = lines.get(key);
       if (prior?.inFlight) throw AppError.conflict('An Ahla step is in progress.', 'AHLA_BUSY');
       const continuing = Boolean(payload.session_id);
@@ -117,7 +121,39 @@ function createDispatcher(provider = liveProvider) {
         throw new Error('Ahla provider confirmation pending');
       }
     };
+  }
+
+  prepare.readBalance = async storeId => {
+    const { rows: [store] } = await db.query(
+      'SELECT ahla_credentials_enc,ahla_revision FROM stores WHERE id=$1 AND is_active', [storeId]);
+    if (!store?.ahla_credentials_enc) throw AppError.conflict('Ahla is not configured for this store.', 'AHLA_NOT_CONFIGURED');
+    const credentials = JSON.parse(decryptSecret(store.ahla_credentials_enc));
+    const key = credentials.phone;
+    expireLines();
+    if (lines.has(key)) throw AppError.conflict('The Ahla line is busy.', 'AHLA_BUSY');
+    lines.set(key,{inFlight:true});
+    try {
+      const cookie = await provider.login(credentials);
+      const send = (code,sessionId,msg) => provider.dispatch(cookie,{
+        ...base,service_code:code,session_id:sessionId,msg,session_continue:'1',cache_enable:false,
+      });
+      const started = parseOoredooResponse(await send('*BalancePDV','',''));
+      if (!started.ok || !started.continues || !started.sessionId || started.promptType !== 'pin') throw new Error('Invalid balance prompt');
+      const { rows:[{ observed_at }] } = await db.query('SELECT clock_timestamp() AS observed_at');
+      const result = parseOoredooResponse(await send('',started.sessionId,credentials.pin));
+      const { storm:balance, loyalty:bonus, bonus:points } = result.balance || {};
+      if (!result.ok || ![balance,bonus,points].every(n=>Number.isFinite(n) && n>=0 && n<1e12)) throw new Error('Invalid balance');
+      return {balance,bonus,points,observed_at,revision:store.ahla_revision};
+    } catch {
+      throw AppError.conflict('Ahla did not return a complete balance. The previous snapshot was kept.', 'AHLA_BALANCE_UNAVAILABLE');
+    } finally {
+      lines.delete(key);
+    }
   };
+  return prepare;
 }
 
-module.exports = { createDispatcher, prepare: createDispatcher() };
+module.exports = {
+  createDispatcher, prepare:createDispatcher(),
+  readBalance: storeId => module.exports.prepare.readBalance(storeId),
+};

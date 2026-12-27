@@ -89,19 +89,21 @@ async function kickoff() {
     check(lock.acquired,'Another staging rehearsal is active');
     phase='migration 015';
     const old=await one(pg,'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    if(old.name==='1000000000014_store_customers'){
+    if(old.name==='1000000000015_store_onboarding'){
       try {
         execFileSync(process.execPath,['./node_modules/node-pg-migrate/bin/node-pg-migrate.js','-d','DATABASE_URL','up','1'],
           {env:{...process.env,DATABASE_URL:url.toString()},stdio:'pipe',timeout:60000});
       } catch (error) {
         const code=String(error.stderr||'').match(/\b(?:code|SQLSTATE)\s*:\s*['"]?([0-9A-Z]{5})/i)?.[1];
-        throw new Error('Migration 015 failed' + (code ? ' SQLSTATE '+code : ''));
+        throw new Error('Migration 016 failed' + (code ? ' SQLSTATE '+code : ''));
       }
     }
     const version=await one(pg,'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    check(version.name==='1000000000015_store_onboarding','Unexpected migration version');
-    console.log(JSON.stringify({check:'store-onboarding-migration',version:version.name}));
-    await pause(5000);
+    check(version.name==='1000000000016_store_ahla_balances','Unexpected migration version');
+    await pg.query('GRANT SELECT, INSERT ON store_ahla_balances TO pos_runtime');
+    await pg.query('GRANT USAGE, SELECT ON SEQUENCE store_ahla_balances_id_seq TO pos_runtime');
+    console.log(JSON.stringify({check:'store-balance-migration',version:version.name}));
+    await pause(old.name===version.name ? 5000 : 105000);
     phase='prepare synthetic Head Office account';
     const tag=randomBytes(5).toString('hex');
     const syntheticPhone=p=>'+213'+p+String(parseInt(tag,16)%100000000).padStart(8,'0');
@@ -187,6 +189,22 @@ async function kickoff() {
     const qty=()=>one(pg,'SELECT quantity FROM stock_balances WHERE store_id=$1 AND product_id=$2',[store.id,fixture.product_id]);
     const before=await qty();
     assert.equal(before.quantity,1);
+    phase='sync the first balance from the Store Admin page';
+    await adminPage.goto(posOrigin+'/admin/ahla',{waitUntil:'domcontentloaded'});
+    const uiSync=apiResponse(adminPage,'/finances/pool/sync');
+    await adminPage.getByRole('button',{name:'Sync Ahla balance',exact:true}).click();
+    const uiSnapshot=await uiSync;
+    expectStatus(uiSnapshot,200);
+    await adminPage.getByText('Opening balance recorded. Sync again to compare.').waitFor();
+    const firstA={status:uiSnapshot.status(),value:(await uiSnapshot.json()).data};
+    const tokens=await Promise.all([adminPage,headPage].map(tab=>tab.evaluate(()=>localStorage.getItem('accessToken'))));
+    check(tokens.every(Boolean),'Finance verification needs both authenticated roles');
+    const finance=async (index,path,method='GET',storeHeader=null)=>{
+      const headers={Authorization:'Bearer '+tokens[index]};
+      if(storeHeader) headers['X-Store-Id']=String(storeHeader);
+      const response=await fetch(apiOrigin+'/api/finances'+path,{method,headers,signal:AbortSignal.timeout(30000)});
+      return {status:response.status,value:(await response.json()).data};
+    };
     await headPage.context().close();
     await adminPage.context().close();
     console.log(JSON.stringify({check:'ahla-rehearsal-phase',phase:'cashier sign-in'}));
@@ -224,7 +242,37 @@ async function kickoff() {
     phase='open register after Ahla verification';
     const opened=apiResponse(page,'/sessions');
     await page.getByRole('button',{name:/open.*register/i}).click();
-    expectStatus(await opened,201);
+    const openResult=await opened;
+    expectStatus(openResult,201);
+    const register=(await openResult.json()).data;
+    phase='sync and reconcile first observations';
+    const aSync=()=>finance(0,'/pool/sync','POST');
+    const bSync=()=>finance(1,'/pool/sync','POST',secondStore);
+    const aReport=()=>finance(0,'/reconciliation/today');
+    const bReport=()=>finance(1,'/reconciliation/today','GET',secondStore);
+    check((await finance(1,'/pool/sync','POST')).status===403,'Unscoped Head Office sync was accepted');
+    check((await finance(0,'/pool/sync','POST',secondStore)).status===403,'Foreign store sync was accepted');
+    const firstB=await bSync();
+    check(firstA.status===200 && firstA.value.balance===1031 && firstA.value.bonus===131 && firstA.value.points===41,
+      'Local provider balance did not match fixture, HTTP '+firstA.status);
+    check(firstB.status===200 && firstB.value.balance===1032 && firstB.value.bonus===132 && firstB.value.points===42,
+      'Alternate provider balance did not match fixture, HTTP '+firstB.status);
+    check((await aReport()).value?.status==='awaiting_comparison','First observation was not opening baseline');
+    phase='reconcile store-specific recorded Storm activity';
+    const activity=await api(page,'/sales/batch',{method:'POST',headers:{'Idempotency-Key':randomUUID()},body:{
+      session_id:register.id,items:[{type:'storm',amount:75}],
+    }});
+    check(activity.status===201,'Recording synthetic Storm activity failed, HTTP '+activity.status);
+    const nextBalances=await Promise.all([aSync(),bSync()]);
+    check(nextBalances.every(r=>r.status===200),'Repeat balance sync failed');
+    const [recA,recB]=await Promise.all([aReport(),bReport()]);
+    check(recA.status===200 && recA.value.status==='compared' && recA.value.activity.stormSold===75 &&
+      recA.value.difference.balance===75 && recA.value.difference.points===0,'Local reconciliation mismatch');
+    check(recB.status===200 && recB.value.status==='compared' && recB.value.activity.stormSold===0 &&
+      recB.value.difference.balance===0 && recB.value.difference.points===0,'Another store was included in reconciliation');
+    checks.push('Both store balances matched the synthetic provider; unsupported global and foreign sync denied; 75 DZD discrepancy isolated to the store with recorded Storm activity');
+    console.log(JSON.stringify({check:'staging-store-balance-results',storm:[firstA.value.balance,firstB.value.balance],
+      differences:[recA.value.difference.balance,recB.value.difference.balance]}));
     phase='accessory checkout through POS';
     await page.getByRole('button',{name:/Sell Accessory \/ Phone/}).first().click();
     await page.getByRole('button',{name:/Synthetic cable/}).click();
@@ -246,7 +294,7 @@ async function kickoff() {
     assert.equal(sale.n,1);
     checks.push('New cashier completed one new-store checkout, displayed receipt and replayed it with only one stock decrement');
     phase='close register';
-    const closed=await api(page,'/sessions/'+request.postDataJSON().session_id+'/close',{method:'POST',body:{closing_cash:receipt.amount}});
+    const closed=await api(page,'/sessions/'+request.postDataJSON().session_id+'/close',{method:'POST',body:{closing_cash:Number(receipt.amount)+75}});
     check(closed.status===200,'Closing register returned HTTP '+closed.status);
     checks.push('Synthetic register closed');
     return {store:store.id,stockBefore:before.quantity,stockAfter:after.quantity,saleCount:sale.n};
@@ -262,9 +310,9 @@ async function kickoff() {
 }
 kickoff().then(result=>{
   state='passed';
-  console.log(JSON.stringify({check:'hosted-store-ahla',status:state,checks,...result,accountsDisabled:true}));
+  console.log(JSON.stringify({check:'hosted-store-balance',status:state,checks,...result,accountsDisabled:true}));
 }).catch(error=>{
   state='failed';
-  console.log(JSON.stringify({check:'hosted-store-ahla',status:state,phase,
+  console.log(JSON.stringify({check:'hosted-store-balance',status:state,phase,
     error:error.name==='TimeoutError'?'UI or network timeout':String(error.code||error.message).split('\n')[0].slice(0,150),checks}));
 });

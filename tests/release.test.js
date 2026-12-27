@@ -37,7 +37,7 @@ app.use(express.json());
 for (const [route, file] of Object.entries({
   products: 'products', customers: 'customers', sales: 'sales', users: 'users', auth: 'auth', inventory: 'inventory',
   advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation', stores: 'store', sessions: 'sessions',
-  purchases: 'purchases', settings: 'settings',
+  purchases: 'purchases', settings: 'settings', finances:'finances',
 })) app.use('/api/' + route, require('../src/routes/' + file + 'Routes'));
 app.use(errorHandler);
 
@@ -442,6 +442,43 @@ test('Ahla uses each store account and server PIN while keeping sessions and ret
   assert.match(JSON.stringify(finish.body),/fixture 21/);
   assert.match(JSON.stringify(finishOther.body),/fixture 22/);
   assert.equal(charges-previous,4);
+});
+
+test('Ahla balance sync and daily reconciliation isolate observations and activity by store', async () => {
+  const local = await actor('balance-admin','admin',cashier.store_id);
+  const head = await actor('balance-head','admin',null);
+  const sync = '/finances/pool/sync';
+  const report = '/finances/reconciliation/today';
+  await call(cashier,'post',sync).expect(403);
+  await call(head,'get',report).expect(403);
+  await call(local,'post',sync).set('X-Store-Id',String(other.store_id)).expect(403);
+  await call(local,'get',report).expect(200).expect(r=>assert.equal(r.body.data.status,'no_snapshot'));
+  const before = await call(local,'post',sync).send({store_id:other.store_id}).expect(200);
+  const first = await call(storeAdmin,'post',sync).expect(200);
+  assert.equal(before.body.data.balance,1021);
+  assert.equal(first.body.data.balance,1022);
+  await call(local,'get',report).expect(200).expect(r=>assert.equal(r.body.data.status,'awaiting_comparison'));
+  await fixtures.query(`INSERT INTO session_storm_entries(session_id,amount,note,entered_at)
+    VALUES($1,60,'Fixture (Orig: 75)',clock_timestamp())`,[shift.id]);
+  await call(local,'post',sync).expect(200);
+  await call(storeAdmin,'post',sync).expect(200);
+  const a = (await call(local,'get',report).expect(200)).body.data;
+  const b = (await call(storeAdmin,'get',report).expect(200)).body.data;
+  assert.equal(a.status,'compared');
+  assert.equal(a.activity.stormSold,75);
+  assert.deepEqual(a.difference,{balance:75,points:0});
+  assert.deepEqual(b.difference,{balance:0,points:0});
+  await call(local,'get','/finances/pool/store').expect(200).expect(r=>assert.equal(r.body.data.balance,1021));
+  await fixtures.query('UPDATE stores SET ahla_revision=ahla_revision+1 WHERE id=$1',[local.store_id]);
+  await call(local,'get',report).expect(200).expect(r=>assert.equal(r.body.data.status,'no_snapshot'));
+  if (process.env.TEST_RUNTIME_PASSWORD) {
+    const dbActor={id:local.id,role:'admin',storeId:local.store_id,isSuperuser:false};
+    await db.asUser(dbActor,async()=>{
+      const result=await db.query('SELECT count(*)::int AS n FROM store_ahla_balances WHERE store_id=$1',[other.store_id]);
+      assert.equal(result.rows[0].n,0);
+      await assert.rejects(db.query('DELETE FROM store_ahla_balances'),{code:'42501'});
+    });
+  }
 });
 
 test('store membership limits listing, shift access, stock and management', async () => {

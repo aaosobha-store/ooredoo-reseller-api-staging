@@ -2,6 +2,7 @@
 
 const express = require('express');
 const financesController = require('../controllers/financesController');
+const balances = require('../controllers/storeAhlaBalancesController');
 const { authenticate } = require('../middleware/authenticate');
 const { authorize } = require('../middleware/authorize');
 
@@ -12,12 +13,12 @@ router.use(authenticate, authorize('admin'));
 
 // ─── Global Pool & Ooredoo Integrations ──────────────────────────────────────
 router.get('/pool', financesController.getPool);
-router.post('/pool/sync', financesController.syncPoolWithOoredoo);
-router.post('/pool/convert/ussd', financesController.autoConvertPoints); // Trigger *582#
+router.post('/pool/sync', balances.sync);
+router.get('/pool/store', balances.latest);
 router.put('/pool', financesController.updatePool); // Manual Recharges/Rewards
 
 // ─── Daily Reconciliation ───────────────────────────────────────────────────
-router.get('/reconciliation/today', financesController.getDailyReconciliation);
+router.get('/reconciliation/today', balances.reconcile);
 router.get('/manual-ledger', financesController.getManualLedger);
 
 // ─── Store Registers ────────────────────────────────────────────────────────

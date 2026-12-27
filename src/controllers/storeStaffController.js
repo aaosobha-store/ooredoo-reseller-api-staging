@@ -91,7 +91,7 @@ exports.replaceAhla = asyncHandler(async (req,res) => {
   const storeId = parseId(req.params.storeId);
   const credentials = encryptAhla(req.body);
   await db.withTransaction(async client => {
-    const result = await client.query('UPDATE stores SET ahla_credentials_enc=$1 WHERE id=$2',[credentials,storeId]);
+    const result = await client.query('UPDATE stores SET ahla_credentials_enc=$1,ahla_revision=ahla_revision+1 WHERE id=$2',[credentials,storeId]);
     if (!result.rowCount) throw AppError.notFound('Store not found.');
     await record(client,req,'UPDATE','stores',storeId,storeId,'Replaced Ahla credentials');
   });
