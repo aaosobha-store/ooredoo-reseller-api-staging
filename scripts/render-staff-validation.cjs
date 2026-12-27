@@ -100,7 +100,7 @@ async function kickoff() {
     check(version.name==='1000000000012_store_catalog','Unexpected staging migration version');
     await pg.query('GRANT SELECT, INSERT, UPDATE, DELETE ON store_products TO pos_runtime');
     console.log(JSON.stringify({check:'store-catalog-migration',version:version.name}));
-    await pause(120000);
+    if (last.name === '1000000000011_store_memberships') await pause(120000);
     const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price,p.real_price,p.commission_amount,b.avg_cost
       FROM stores s JOIN stock_balances b ON b.store_id=s.id JOIN products p ON p.id=b.product_id
       WHERE s.name='Render staging synthetic store' AND p.name='Synthetic cable'`);
@@ -112,7 +112,7 @@ async function kickoff() {
     actors.push(cashier.id);
     await pg.query("INSERT INTO user_store_memberships(user_id,store_id,role) VALUES($1,$2,'cashier') ON CONFLICT DO NOTHING",[cashier.id,fixture.store_id]);
     const foreignName = 'Render staging alternate catalog fixture';
-    await pg.query("INSERT INTO stores(name) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM stores WHERE name=$1)", [foreignName]);
+    await pg.query("INSERT INTO stores(name) SELECT $1::varchar WHERE NOT EXISTS (SELECT 1 FROM stores WHERE name=$1::varchar)", [foreignName]);
     const foreignStore = await one(pg, "SELECT id FROM stores WHERE is_active AND name=$1", [foreignName]);
     const price = Number(fixture.price) + 25;
     for (const [storeId, amount] of [[fixture.store_id, price], [foreignStore.id, price + 60]]) {
