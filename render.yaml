@@ -1,0 +1,78 @@
+services:
+  - type: web
+    name: ooredoo-staging-api
+    repo: https://github.com/aaosobha-store/ooredoo-reseller-api-staging
+    branch: main
+    runtime: docker
+    plan: free
+    region: frankfurt
+    autoDeployTrigger: 'off'
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: POOL_AUTO_RECONCILE
+        value: 'false'
+      - key: REQUIRE_ADMIN_TOTP
+        value: 'true'
+      - key: DB_HOST
+        fromDatabase:
+          name: ooredoo-staging-db
+          property: host
+      - key: DB_NAME
+        fromDatabase:
+          name: ooredoo-staging-db
+          property: database
+      - key: DB_USER
+        value: pos_runtime
+      - key: DB_PASSWORD
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: MFA_SECRET
+        sync: false
+      - key: MFA_ENCRYPTION_KEY
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+
+  - type: web
+    name: ooredoo-staging-pos
+    repo: https://github.com/aaosobha-store/ooredoo-pos-client-staging
+    branch: main
+    runtime: static
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci && npm run build:release
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_URL
+        sync: false
+      - key: POS_APPROVED_API_ORIGIN
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: no-referrer
+      - path: /*
+        name: Content-Security-Policy-Report-Only
+        value: "default-src 'self'; connect-src 'self' https://ooredoo-staging-api.onrender.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+
+databases:
+  - name: ooredoo-staging-db
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: '15'
+    ipAllowList: []
+
