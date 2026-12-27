@@ -274,7 +274,7 @@ test('store membership limits listing, shift access, stock and management', asyn
   assert.equal((await call(storeAdmin,'get','/products/'+product.id).expect(200)).body.data.stock_quantity,0);
   const path = '/stores/'+cashier.store_id+'/memberships/'+other.id;
   await call(storeAdmin,'put',path).send({role:'admin'}).expect(403);
-  await call(admin,'put',path).send({role:'cashier'}).expect(200);
+  await call(importer,'put',path).send({role:'cashier'}).expect(200);
   await call(other,'get','/stores').expect(401);
   const updated = await one('SELECT * FROM users WHERE id=$1',[other.id]);
   await fixtures.query("INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 hour')",[other.id,randomUUID()]);
@@ -283,6 +283,6 @@ test('store membership limits listing, shift access, stock and management', asyn
   assert.equal(selected.body.data.storeId,cashier.store_id);
   const foreignShift = await call(updated,'get','/sessions/'+shift.id).set('X-Store-Id',cashier.store_id);
   assert.ok([403,404].includes(foreignShift.status));
-  await call(admin,'delete',path).expect(200);
+  await call(importer,'delete',path).expect(200);
   await call(updated,'get','/stores').expect(401);
 });
