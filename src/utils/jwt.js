@@ -18,6 +18,7 @@ const signAccessToken = (user) =>
       username: user.username,
       role:    user.role,
       storeId: user.store_id ?? null,
+      membershipVersion: user.membership_version,
     },
     env.JWT_ACCESS_SECRET,
     {

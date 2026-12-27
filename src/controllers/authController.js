@@ -99,6 +99,17 @@ const shapeUser = (u) => ({
 
 /** Issue the real session (short-lived access JWT + HttpOnly refresh cookie). */
 const issueSession = async (user, req, res) => {
+  const { rows: [identity] } = await db.query(
+    `SELECT u.is_superuser, u.membership_version, m.role, m.store_id FROM users u
+      LEFT JOIN LATERAL (
+        SELECT m.role, m.store_id FROM user_store_memberships m JOIN stores s ON s.id=m.store_id
+        WHERE m.user_id=u.id AND s.is_active
+        ORDER BY (m.store_id=u.store_id) DESC NULLS LAST, m.store_id LIMIT 1
+      ) m ON TRUE WHERE u.id=$1`, [user.id]
+  );
+  user = { ...user, role: identity.is_superuser ? 'admin' : identity.role,
+    membership_version: identity.membership_version,
+    store_id: identity.is_superuser ? null : identity.store_id };
   const accessToken = signAccessToken(user);
   const rawRefresh  = generateRefreshToken();
   const expiresAt   = refreshTokenExpiresAt();
@@ -539,7 +550,7 @@ const refresh = asyncHandler(async (req, res) => {
 
   const { rows } = await db.query(
     `SELECT rt.id, rt.user_id, rt.expires_at, rt.is_revoked,
-            u.username, u.full_name, u.role, u.store_id, u.is_active
+            u.username, u.full_name, u.role, u.store_id, u.is_active, u.membership_version
      FROM refresh_tokens rt
      JOIN users u ON u.id = rt.user_id
      WHERE rt.token_hash = $1 LIMIT 1`,
@@ -586,6 +597,7 @@ const refresh = asyncHandler(async (req, res) => {
     username: record.username,
     role:     record.role,
     store_id: record.store_id,
+    membership_version: record.membership_version,
   });
   const newRawRefresh  = generateRefreshToken();
   const newRefreshHash = hashRefreshToken(newRawRefresh);
@@ -664,7 +676,12 @@ const me = asyncHandler(async (req, res) => {
     [req.user.id]
   );
   if (!rows[0]) throw AppError.notFound('User not found.');
-  sendSuccess(res, shapeUser(rows[0]));
+  const store = req.user.memberships.find(entry => entry.id === req.user.storeId);
+  sendSuccess(res, {
+    ...shapeUser({ ...rows[0], role: req.user.role, store_id: req.user.storeId, store_name: store?.name ?? null }),
+    isSuperuser: req.user.isSuperuser,
+    memberships: req.user.memberships,
+  });
 });
 
 // ─── POST /api/auth/password/change/start  (authenticated) ───────────────────

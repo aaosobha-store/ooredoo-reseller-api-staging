@@ -11,11 +11,12 @@ function identity(user, key) {
   return [user.id, key];
 }
 
-async function lookup(client, ids) {
+async function lookup(client, ids, storeId) {
   const { rows: [row] } = await client.query(
     `SELECT kind, fingerprint, finished_at,
             CASE WHEN finished_at > now() - interval '24 hours' THEN response END AS response
-       FROM pos_operations WHERE cashier_id=$1 AND operation_id=$2`, ids);
+       FROM pos_operations WHERE cashier_id=$1 AND operation_id=$2
+         AND ($3::int IS NULL OR store_id=$3)`, [...ids, storeId]);
   if (!row) throw AppError.notFound('Operation not recorded.', 'OPERATION_MISSING');
   return row;
 }
@@ -34,10 +35,10 @@ async function claim(client, req, kind) {
   const ids = identity(req.user, key);
   const fingerprint = createHash('sha256').update(JSON.stringify(req.body)).digest('hex');
   const inserted = await client.query(
-    `INSERT INTO pos_operations(cashier_id, operation_id, kind, fingerprint)
-     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [...ids, kind, fingerprint]);
+    `INSERT INTO pos_operations(cashier_id, operation_id, kind, fingerprint, store_id)
+     VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [...ids, kind, fingerprint, req.user.storeId]);
   if (inserted.rowCount) return { ids };
-  const row = await lookup(client, ids);
+  const row = await lookup(client, ids, req.user.storeId);
   if (row.kind !== kind || row.fingerprint !== fingerprint) {
     throw AppError.conflict('Operation ID already used for another request.', 'OPERATION_MISMATCH');
   }
@@ -52,7 +53,7 @@ async function finish(client, operation, response) {
 }
 
 async function status(req, res) {
-  const row = await lookup(db, identity(req.user, req.params.key));
+  const row = await lookup(db, identity(req.user, req.params.key), req.user.storeId);
   res.set('Cache-Control', 'no-store').json({ kind: row.kind, result: result(row) });
 }
 

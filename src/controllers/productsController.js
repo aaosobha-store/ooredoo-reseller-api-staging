@@ -48,24 +48,30 @@ const deleteCategory = asyncHandler(async (req, res) => {
 
 // Columns every role may see. Cost data (avg_cost, last_purchase_price) is admin-only.
 const PUBLIC_COLS = `p.id, p.sku, p.name, p.price, p.real_price, p.commission_amount, p.loyalty_points, p.low_stock_threshold,
-  p.stock_quantity, p.is_active, p.category_id, p.barcode, p.brand_id, p.model, p.unit, p.tax_rate, p.track_serial,
+  p.is_active, p.category_id, p.barcode, p.brand_id, p.model, p.unit, p.tax_rate, p.track_serial,
   p.reorder_level, p.warranty_duration_months, p.parent_product_id, p.variant_attributes, p.description`;
 const ADMIN_COLS = `${PUBLIC_COLS}, p.avg_cost, p.last_purchase_price`;
 
 const listProducts = asyncHandler(async (req, res) => {
   const isCashier = req.user.role === 'cashier';
+  const stock = 'CASE WHEN $1::int IS NULL THEN p.stock_quantity ELSE COALESCE(sb.quantity, 0) END AS stock_quantity';
   const where = isCashier ? `WHERE p.is_active = TRUE` : '';
   const { rows } = await db.query(
-    `SELECT ${isCashier ? PUBLIC_COLS : ADMIN_COLS}, pc.name AS category_name, br.name AS brand_name
+    `SELECT ${req.user.isSuperuser ? ADMIN_COLS : PUBLIC_COLS}, ${stock}, pc.name AS category_name, br.name AS brand_name
        FROM products p LEFT JOIN product_categories pc ON pc.id = p.category_id LEFT JOIN brands br ON br.id = p.brand_id
-       ${where} ORDER BY pc.sort_order, p.name`);
+       LEFT JOIN stock_balances sb ON sb.product_id=p.id AND sb.store_id=$1
+       ${where} ORDER BY pc.sort_order, p.name`, [req.user.storeId]);
   sendSuccess(res, rows);
 });
 
 const getProduct = asyncHandler(async (req, res) => {
-  const { rows } = await db.query('SELECT * FROM products WHERE id = $1', [parseId(req.params.id)]);
+  const { rows } = await db.query(
+    `SELECT p.*, CASE WHEN $2::int IS NULL THEN p.stock_quantity ELSE COALESCE(sb.quantity, 0) END AS stock_quantity
+     FROM products p LEFT JOIN stock_balances sb ON sb.product_id=p.id AND sb.store_id=$2
+     WHERE p.id=$1 AND ($3 OR p.is_active)`, [parseId(req.params.id), req.user.storeId, req.user.role === 'admin']
+  );
   if (!rows[0]) throw AppError.notFound('Product not found.');
-  if (req.user.role !== 'admin') { delete rows[0].avg_cost; delete rows[0].last_purchase_price; }
+  if (!req.user.isSuperuser) { delete rows[0].avg_cost; delete rows[0].last_purchase_price; }
   sendSuccess(res, rows[0]);
 });
 

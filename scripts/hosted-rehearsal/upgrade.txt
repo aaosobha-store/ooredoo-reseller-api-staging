@@ -86,7 +86,7 @@ const legacyTotals = async c => (await c.query(`SELECT
      assert.equal((await reconcile(c)).ok, true);
      return { ...totals, ...ledger, balance: balance.units };
    });
-   assert.deepEqual(after, { migrations: 11, units: 11, legacy_schema: false, opening: 1, movement_units: 11, store, balance: 11 });
+   assert.deepEqual(after, { migrations: 12, units: 11, legacy_schema: false, opening: 1, movement_units: 11, store, balance: 11 });
    const beginRollback = Date.now();
    restore(snapshot, rollback);
    assert.deepEqual(await using(rollback, legacyTotals), before);

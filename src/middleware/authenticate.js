@@ -3,6 +3,7 @@
 const db                    = require('../config/db');
 const { verifyAccessToken } = require('../utils/jwt');
 const AppError              = require('../utils/AppError');
+const { checkStoreRoute } = require('./storeScope');
 
 /**
  * Verifies the Authorization: Bearer <token> header AND confirms the user is still
@@ -35,7 +36,7 @@ const authenticate = async (req, res, next) => {
 
   try {
     const { rows } = await db.query(
-      `SELECT u.id, u.username, u.role, u.store_id, u.is_active,
+      `SELECT u.id, u.username, u.store_id, u.is_active, u.is_superuser, u.membership_version,
               EXISTS (
                 SELECT 1 FROM refresh_tokens rt
                  WHERE rt.user_id = u.id
@@ -53,17 +54,46 @@ const authenticate = async (req, res, next) => {
       return next(AppError.forbidden('Account is deactivated. Contact admin.', 'ACCOUNT_DISABLED'));
     }
 
-    if (!user.has_active_session) {
+    if (!user.has_active_session || decoded.membershipVersion !== user.membership_version) {
       return next(AppError.unauthorized('Session has been revoked. Please log in again.', 'SESSION_REVOKED'));
     }
 
-    // Attach a normalised user object — controllers rely on this shape.
+    const rawStore = req.get('X-Store-Id');
+    if (rawStore !== undefined && (!/^[1-9]\d{0,9}$/.test(rawStore) || Number(rawStore) > 2147483647)) {
+      return next(AppError.badRequest('Invalid store selection.', 'INVALID_STORE'));
+    }
+    const memberships = (await db.query(
+      `SELECT s.id, s.name, m.role FROM stores s
+         LEFT JOIN user_store_memberships m ON m.store_id=s.id AND m.user_id=$1
+        WHERE s.is_active AND ($2 OR m.user_id IS NOT NULL)
+        ORDER BY (s.id = $3) DESC NULLS LAST, s.id`,
+      [user.id, user.is_superuser, user.store_id]
+    )).rows;
+    const openShift = !user.is_superuser && memberships.some(store => store.role === 'cashier')
+      ? (await db.withRLS(user.id, 'cashier', client => client.query(
+        "SELECT store_id FROM cashier_sessions WHERE cashier_id=$1 AND status='open'", [user.id]
+      ))).rows[0]
+      : null;
+    const selected = rawStore === undefined
+      ? (user.is_superuser ? null : (memberships.find(store => store.id === openShift?.store_id) ?? memberships[0]))
+      : memberships.find(store => store.id === Number(rawStore));
+    if (rawStore !== undefined && !selected) {
+      return next(AppError.forbidden('Store access denied.', 'STORE_ACCESS_DENIED'));
+    }
+    if (rawStore !== undefined && openShift && openShift.store_id !== selected.id) {
+      return next(AppError.conflict('Close the open register before switching stores.', 'OPEN_REGISTER_OTHER_STORE'));
+    }
+
     req.user = {
       id:       user.id,
       username: user.username,
-      role:     user.role,
-      storeId:  user.store_id ?? null,
+      role:     user.is_superuser ? 'admin' : (selected?.role ?? null),
+      storeId:  selected?.id ?? null,
+      isSuperuser: user.is_superuser,
+      memberships,
     };
+
+    checkStoreRoute(req);
 
     // Convenience: client IP for audit logs (if not already attached globally)
     if (!req.clientIp) req.clientIp = req.ip || req.socket?.remoteAddress || null;

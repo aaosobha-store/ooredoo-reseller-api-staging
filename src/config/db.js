@@ -32,7 +32,8 @@ pool.on('error', (err) => {
 });
 
 // Scope database identity to the authenticated request, never to the pooled connection.
-const asUser = ({ id, role }, callback) => requestUser.run({ id, role }, callback);
+const asUser = ({ id, role, storeId, isSuperuser }, callback) =>
+  requestUser.run({ id, role, storeId, isSuperuser }, callback);
 const query = (text, params) => requestUser.getStore()
   ? withTransaction(client => client.query(text, params))
   : pool.query(text, params);
@@ -52,8 +53,10 @@ const withTransaction = async (callback) => {
     const actor = requestUser.getStore();
     if (actor) {
       await client.query(
-        "SELECT set_config('app.current_user_id',$1,true), set_config('app.current_user_role',$2,true)",
-        [String(actor.id), actor.role === 'admin' ? 'admin' : 'cashier']
+        `SELECT set_config('app.current_user_id',$1,true), set_config('app.current_user_role',$2,true),
+                set_config('app.current_store_id',$3,true), set_config('app.store_scope',$4,true)`,
+        [String(actor.id), actor.role === 'admin' ? 'admin' : 'cashier',
+          String(actor.storeId ?? ''), actor.isSuperuser === false ? 'member' : 'global']
       );
     }
     const result = await callback(client);
@@ -81,7 +84,9 @@ const withTransaction = async (callback) => {
  * @param {(client: import('pg').PoolClient) => Promise<any>} callback
  */
 const withRLS = (userId, role, callback) =>
-  asUser({ id: userId, role }, () => withTransaction(callback));
+  requestUser.getStore()
+    ? withTransaction(callback)
+    : asUser({ id: userId, role }, () => withTransaction(callback));
 
 // ─── Health check ───────────────────────────────────────────────────────────
 

@@ -9,8 +9,9 @@ const { callOoredooApi } = require('../services/ooredooService');
 const operations = require('../services/operations');
 const inventory = require('../services/inventoryService');
 
-const resolveActiveSession = async (sessionId, cashierId, client = db) => {
-  const { rows } = await client.query(`SELECT cs.* FROM cashier_sessions cs WHERE cs.id = $1 AND cs.cashier_id = $2`, [sessionId, cashierId]);
+const resolveActiveSession = async (sessionId, cashierId, client = db, storeId = null) => {
+  const { rows } = await client.query(`SELECT cs.* FROM cashier_sessions cs WHERE cs.id = $1 AND cs.cashier_id = $2
+    AND ($3::int IS NULL OR cs.store_id=$3)`, [sessionId, cashierId, storeId]);
   if (!rows[0]) throw AppError.notFound('Session not found.');
   if (rows[0].status !== 'open') throw AppError.conflict('Cannot add sales to a closed session.', 'SESSION_CLOSED');
   return rows[0];
@@ -400,12 +401,15 @@ const recordBatchSale = asyncHandler(async (req, res) => {
 
   const customerId = req.body.customer_id ? parseId(req.body.customer_id, 'customer_id') : null;
   const totalRequestedPoints = req.body.points_redeemed ? Math.max(0, parseFloat(req.body.points_redeemed) || 0) : 0;
+  if (req.user.storeId && (customerId || totalRequestedPoints)) {
+    throw AppError.forbidden('Customer-linked checkout is unavailable for store-scoped accounts.', 'STORE_SCOPE_REQUIRED');
+  }
 
 
   const result = await db.withTransaction(async (client) => {
     const operation = await operations.claim(client, req, 'batch');
     if (operation.replay) return operation.replay;
-    const session = await resolveActiveSession(sessionId, req.user.id, client);
+    const session = await resolveActiveSession(sessionId, req.user.id, client, req.user.storeId);
     const storeId = session.store_id;
 
     const { rows: sRows } = await client.query('SELECT key, value FROM loyalty_settings');
@@ -937,7 +941,14 @@ const recordDebtRepayment = asyncHandler(async (req, res) => {
 });
 
 const getSessionHistory = asyncHandler(async (req, res) => {
-  const sessionId = req.params.sessionId;
+  const sessionId = parseId(req.params.sessionId);
+  if (req.user.storeId) {
+    const { rows } = await db.query(
+      'SELECT id FROM cashier_sessions WHERE id=$1 AND store_id=$2 AND ($3 OR cashier_id=$4)',
+      [sessionId, req.user.storeId, req.user.role === 'admin', req.user.id]
+    );
+    if (!rows.length) throw AppError.notFound('Session not found.');
+  }
 
   const { rows: sRows } = await db.query("SELECT value FROM loyalty_settings WHERE key = 'point_to_dzd_value'");
   const ptVal = sRows[0] ? parseFloat(sRows[0].value) : 1;

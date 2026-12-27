@@ -37,18 +37,19 @@ const app = express();
 app.use(express.json());
 for (const [route, file] of Object.entries({
   products: 'products', customers: 'customers', sales: 'sales', users: 'users', auth: 'auth', inventory: 'inventory',
-  advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation',
-})) app.use('/' + route, require('../src/routes/' + file + 'Routes'));
+  advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation', stores: 'store', sessions: 'sessions',
+})) app.use('/api/' + route, require('../src/routes/' + file + 'Routes'));
 app.use(errorHandler);
 
-let cashier, other, admin, importer, shift, product;
+let cashier, other, admin, importer, storeAdmin, shift, product;
 const tag = randomUUID().slice(0, 8);
 const password = randomUUID();
 const one = async (sql, args=[]) => (await fixtures.query(sql, args)).rows[0];
-const call = (who, method, url) => request(app)[method](url).set('Authorization', 'Bearer ' + signAccessToken(who));
+const call = (who, method, url) => request(app)[method]('/api' + url).set('Authorization', 'Bearer ' + signAccessToken(who));
 async function actor(name, role, store) {
-  const user = await one(`INSERT INTO users(username,full_name,password_hash,role,store_id)
-    VALUES($1,$2,$3,$4,$5) RETURNING *`, [name+tag, name, await bcrypt.hash(password, 4), role, store]);
+  const user = await one(`INSERT INTO users(username,full_name,password_hash,role,store_id,is_superuser)
+    VALUES($1,$2,$3,$4,$5,$6) RETURNING *`, [name+tag, name, await bcrypt.hash(password, 4), role, store, role==='admin' && !store]);
+  if (store) await fixtures.query('INSERT INTO user_store_memberships VALUES ($1,$2,$3)', [user.id,store,role]);
   await db.query("INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 hour')", [user.id,randomUUID()]);
   return user;
 }
@@ -66,6 +67,7 @@ before(async () => {
   other = await actor('second','cashier',second.id);
   admin = await actor('manager','admin',null);
   importer = await actor('importer','admin',null);
+  storeAdmin = await actor('store-manager','admin',second.id);
   shift = await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,40) RETURNING id',[cashier.id,store.id]);
   product = await one(`INSERT INTO products(name,price,real_price,category_id)
     SELECT $1,150,90,id FROM product_categories WHERE name='Inventory test category' RETURNING id`,['Fixture '+tag]);
@@ -74,17 +76,13 @@ before(async () => {
 });
 after(async () => { confirm.resolve(); await Promise.all([db.pool.end(),fixtures.end()]); });
 
-test('delayed provider, lost POS confirmation and retry produce one charge, sale, movement and receipt', async () => {
+test('store staff cannot call the shared provider and retrying a sale returns one receipt', async () => {
   const key = randomUUID();
   const send = () => call(cashier,'post','/sales/proxy/nbservice').set('Idempotency-Key',key).send({msg:'synthetic'});
-  const first = send().then(r=>r);
-  await Promise.race([received.promise, first.then(r => { throw new Error('Unexpected provider status '+r.status); })]);
-  const waiting = await send();
-  assert.equal(waiting.body.code, 'OPERATION_PENDING');
-  confirm.resolve();
-  assert.equal((await first).status,200);
-  assert.equal((await send()).body.code,0);
-  assert.equal(charges,1);
+  const denied = await send();
+  assert.equal(denied.status,403);
+  assert.equal(denied.body.code,'STORE_SCOPE_REQUIRED');
+  assert.equal(charges,0);
 
   await db.query("INSERT INTO sim_balances(owner_type,owner_id,quantity) VALUES('store',$1,2) ON CONFLICT (owner_type,owner_id) DO UPDATE SET quantity=sim_balances.quantity+2",[cashier.store_id]);
   const simQty = async () => (await one("SELECT quantity FROM sim_balances WHERE owner_type='store' AND owner_id=$1",[cashier.store_id])).quantity;
@@ -118,12 +116,12 @@ test('concurrent accessory checkout has one stock movement and one sale', async 
   assert.equal((await one('SELECT stock_quantity FROM products WHERE id=$1',[product.id])).stock_quantity,1);
 });
 
-test('cashiers can only post to their own shift and return a sale at its store', async () => {
+test('cashiers can only post to their own shift and unscoped returns remain disabled', async () => {
   const sale = await one('SELECT id FROM session_accessory_sales WHERE session_id=$1',[shift.id]);
   await call(other,'post','/sales/batch').set('Idempotency-Key',randomUUID()).send({session_id:shift.id,items:[{type:'storm',amount:70}]}).expect(404);
   const payload = { accessory_sale_id:sale.id, reason:'Fixture return', idempotency_key:randomUUID() };
-  await call(other,'post','/inventory/customer-returns').send(payload).expect(404);
-  await call(cashier,'post','/inventory/customer-returns').send(payload).expect(201);
+  await call(other,'post','/inventory/customer-returns').send(payload).expect(403);
+  await call(cashier,'post','/inventory/customer-returns').send(payload).expect(403);
   await call(cashier,'get','/inventory/customer-returns').expect(403);
   await call(admin,'get','/inventory/customer-returns').expect(200);
 });
@@ -131,35 +129,28 @@ test('cashiers can only post to their own shift and return a sale at its store',
 for (const path of ['/customer-validation','/advances/salary','/users']) {
   test('staff scope '+path, async () => {
     const self = await call(cashier,'get',path);
-    if (path === '/users') {
-      assert.equal(self.status,200);
-      assert.deepEqual(self.body.data.map(u=>u.id), [cashier.id]);
-    } else assert.equal(self.status,403);
+    assert.equal(self.status,403);
     const all = await call(admin,'get',path);
     assert.equal(all.status,200,all.body.message);
   });
 }
 
-test('cashier and manager CSV exports separate personal and admin totals', async () => {
+test('legacy CSV export is available only to the global administrator', async () => {
   const today = (await one("SELECT to_char(current_date,'YYYY-MM-DD') AS day")).day;
   const path = '/reports/range/export.csv?from='+today+'&to='+today;
-  for(const who of [cashier, other, admin]) {
-    const csv = await call(who,'get',path);
-    assert.equal(csv.status,200,csv.body.message);
-    assert.match(csv.text,/Total Billed Revenue/);
-    if (who === other) assert.match(csv.text,/Storm Revenue \(DZD\);0\.00/);
-    if (who === cashier) assert.match(csv.text,/Storm Revenue \(DZD\);75\.00/);
-    assert.equal(csv.text.includes('Net Profit (DZD)'), who===admin);
-    assert.ok(!csv.text.includes(who.password_hash));
-  }
+  await call(cashier,'get',path).expect(403);
+  await call(storeAdmin,'get',path).expect(403);
+  const csv = await call(admin,'get',path).expect(200);
+  assert.match(csv.text,/Total Billed Revenue/);
+  assert.ok(!csv.text.includes(admin.password_hash));
 });
 
 test('admin MFA enrollment and authorized reset are audited', async () => {
-  const login = await request(app).post('/auth/login').send({username:admin.username,password});
+  const login = await request(app).post('/api/auth/login').send({username:admin.username,password});
   assert.equal(login.status,200,login.body.message);
   const challenge = login.body.data;
   assert.equal(challenge.stage,'totp_enroll');
-  const verifyResponse = await request(app).post('/auth/mfa/totp/verify').send({
+  const verifyResponse = await request(app).post('/api/auth/mfa/totp/verify').send({
     challengeToken:challenge.challengeToken, code:authenticator.generate(challenge.totpSetup.secret),
   });
   assert.equal(verifyResponse.status,200,verifyResponse.body.message);
@@ -262,17 +253,36 @@ test('CSV output keeps text literal, delimiters quoted and signed totals numeric
     "'=1+2;'+123;'@alias;'-item;'00123;\"A; \"\"B\"\"\";-12.50");
 });
 
-test('rejects unkeyed batch and provider requests before creating any operation', async () => {
+test('rejects unkeyed batch and scoped provider requests before creating any operation', async () => {
   const operations = () => one('SELECT count(*)::int AS n FROM pos_operations');
   const before = await operations();
   const providerCalls = charges;
-  for (const [path, body] of [
-    ['/sales/batch', { session_id: shift.id, items: [{ type: 'storm', amount: 70 }] }],
-    ['/sales/proxy/nbservice', { msg: 'synthetic' }],
-  ]) {
-    const response = await call(cashier, 'post', path).send(body).expect(400);
-    assert.equal(response.body.code, 'OPERATION_KEY_REQUIRED');
-  }
+  const response = await call(cashier, 'post', '/sales/batch')
+    .send({ session_id: shift.id, items: [{ type: 'storm', amount: 70 }] }).expect(400);
+  assert.equal(response.body.code, 'OPERATION_KEY_REQUIRED');
+  await call(cashier, 'post', '/sales/proxy/nbservice').send({ msg: 'synthetic' }).expect(403);
   assert.deepEqual(await operations(), before);
   assert.equal(charges, providerCalls);
+});
+
+test('store membership limits listing, shift access, stock and management', async () => {
+  const stores = await call(storeAdmin,'get','/stores').expect(200);
+  assert.deepEqual(stores.body.data.map(s => s.id), [other.store_id]);
+  await call(storeAdmin,'get','/sessions/'+shift.id).expect(404);
+  await call(storeAdmin,'get','/sessions/'+shift.id+'/history').expect(404);
+  await call(storeAdmin,'get','/products/'+product.id).set('X-Store-Id',cashier.store_id).expect(403);
+  assert.equal((await call(storeAdmin,'get','/products/'+product.id).expect(200)).body.data.stock_quantity,0);
+  const path = '/stores/'+cashier.store_id+'/memberships/'+other.id;
+  await call(storeAdmin,'put',path).send({role:'admin'}).expect(403);
+  await call(admin,'put',path).send({role:'cashier'}).expect(200);
+  await call(other,'get','/stores').expect(401);
+  const updated = await one('SELECT * FROM users WHERE id=$1',[other.id]);
+  await fixtures.query("INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 hour')",[other.id,randomUUID()]);
+  await call(other,'get','/stores').expect(401);
+  const selected = await call(updated,'get','/auth/me').set('X-Store-Id',cashier.store_id).expect(200);
+  assert.equal(selected.body.data.storeId,cashier.store_id);
+  const foreignShift = await call(updated,'get','/sessions/'+shift.id).set('X-Store-Id',cashier.store_id);
+  assert.ok([403,404].includes(foreignShift.status));
+  await call(admin,'delete',path).expect(200);
+  await call(updated,'get','/stores').expect(401);
 });

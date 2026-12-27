@@ -37,6 +37,9 @@ const resolveSession = async (sessionId, req, client) => {
   if (!rows[0]) throw AppError.notFound('Session not found.');
 
   const session = rows[0];
+  if (!req.user.isSuperuser && session.store_id !== req.user.storeId) {
+    throw AppError.notFound('Session not found.');
+  }
   if (req.user.role !== 'admin' && session.cashier_id !== req.user.id) {
     throw AppError.forbidden('Access denied to this session.', 'INSUFFICIENT_OWNERSHIP');
   }
@@ -54,13 +57,16 @@ const openSession = asyncHandler(async (req, res) => {
 
   const { rows: userRows } = await db.query(
     `SELECT id, store_id, role, COALESCE(NULLIF(work_start_time, ''), '08:00') AS work_start_time
-       FROM users WHERE id = $1 AND is_active = TRUE`,
-    [cashierId]
+       FROM users WHERE id = $1 AND is_active = TRUE
+         AND ($2::int IS NULL OR EXISTS (
+           SELECT 1 FROM user_store_memberships m WHERE m.user_id=users.id AND m.store_id=$2 AND m.role='cashier'
+         ))`,
+    [cashierId, req.user.storeId]
   );
   if (!userRows[0]) throw AppError.notFound('Cashier not found.');
-  if (userRows[0].role !== 'cashier') throw AppError.badRequest('Only cashier accounts can have sessions.', 'VALIDATION_ERROR');
+  if (!req.user.storeId && userRows[0].role !== 'cashier') throw AppError.badRequest('Only cashier accounts can have sessions.', 'VALIDATION_ERROR');
 
-  const storeId = userRows[0].store_id;
+  const storeId = req.user.storeId ?? userRows[0].store_id;
 
   // Check if this cashier already has an OPEN session
   const { rows: openExisting } = await db.query(
@@ -83,8 +89,10 @@ const openSession = asyncHandler(async (req, res) => {
   if (shiftMode !== 'regular' && coveredCashierId && coveredCashierId !== cashierId) {
     const { rows: peerRows } = await db.query(
       `SELECT id, full_name, COALESCE(NULLIF(work_start_time, ''), '08:00') AS work_start_time
-         FROM users WHERE id = $1 AND role = 'cashier'`,
-      [coveredCashierId]
+         FROM users WHERE id = $1 AND is_active AND EXISTS (
+           SELECT 1 FROM user_store_memberships m WHERE m.user_id=users.id AND m.store_id=$2 AND m.role='cashier'
+         )`,
+      [coveredCashierId, storeId]
     );
     if (peerRows[0]) {
       shiftStartOverride = peerRows[0].work_start_time;
@@ -103,8 +111,9 @@ const openSession = asyncHandler(async (req, res) => {
         WHERE cs.session_date = (NOW() AT TIME ZONE 'Africa/Algiers')::date
           AND cs.shift_mode = 'swap'
           AND cs.covered_cashier_id = $1
+          AND cs.store_id = $2
         ORDER BY cs.id DESC LIMIT 1`,
-      [cashierId]
+      [cashierId, storeId]
     );
     if (swapPeerRows[0]) {
       shiftMode = 'swap';
@@ -148,13 +157,12 @@ const listSessions = asyncHandler(async (req, res) => {
 
   // Return fellow active cashiers and their shift schedules for the POS shift cover/swap selector
   if (req.query.peers === '1') {
-    const { rows: meRows } = await db.query(`SELECT store_id FROM users WHERE id = $1`, [req.user.id]);
-    const myStoreId = meRows[0]?.store_id || null;
+    const myStoreId = req.user.storeId;
     const { rows: peers } = await db.query(
       `SELECT u.id,
               u.full_name,
               u.username,
-              u.store_id,
+              COALESCE($1::int, u.store_id) AS store_id,
               st.name AS store_name,
               COALESCE(NULLIF(u.work_start_time, ''), '08:00') AS work_start_time,
               COALESCE(NULLIF(u.work_end_time, ''), '15:00') AS work_end_time,
@@ -165,18 +173,24 @@ const listSessions = asyncHandler(async (req, res) => {
                    AND cs.session_date = (NOW() AT TIME ZONE 'Africa/Algiers')::date
               ) AS worked_today
          FROM users u
-         LEFT JOIN stores st ON st.id = u.store_id
-        WHERE u.role = 'cashier'
-          AND u.is_active = TRUE
-          AND ($1::int IS NULL OR u.store_id = $1 OR u.id = $2)
+         LEFT JOIN stores st ON st.id = COALESCE($1::int, u.store_id)
+        WHERE u.is_active = TRUE AND (
+          ($1::int IS NULL AND u.role='cashier') OR EXISTS (
+            SELECT 1 FROM user_store_memberships m WHERE m.user_id=u.id AND m.store_id=$1 AND m.role='cashier'
+          ))
         ORDER BY u.full_name ASC`,
-      [myStoreId, req.user.id]
+      [myStoreId]
     );
     return sendSuccess(res, peers);
   }
 
   const params = [];
   const conditions = [];
+
+  if (req.user.storeId) {
+    params.push(req.user.storeId);
+    conditions.push(`cs.store_id = $${params.length}`);
+  }
 
   if (req.user.role !== 'admin') {
     params.push(req.user.id);

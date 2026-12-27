@@ -84,20 +84,23 @@ async function kickoff() {
   try {
     const lock = await one(pg,"SELECT pg_try_advisory_lock(hashtext('render-staging-staff-validation')) AS acquired");
     check(lock.acquired,'Another staff validation is active');
-    phase='verify and apply catalog migration';
+    phase='verify and apply membership migration';
     const oldSchema = await one(pg, "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='offers'::regclass AND attname='commission_points' AND NOT attisdropped) AS commission, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='offers'::regclass AND attname='loyalty_points' AND NOT attisdropped) AS loyalty");
     console.log(JSON.stringify({check:'checkout-schema-before',...oldSchema}));
     const last = await one(pg, 'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    if (last.name === '1000000000009_product_imports') {
+    if (last.name === '1000000000010_offer_catalog') {
       try {
         execFileSync(process.execPath, ['./node_modules/node-pg-migrate/bin/node-pg-migrate.js','-d','DATABASE_URL','up','1'], { env:{...process.env,DATABASE_URL:url.toString()}, stdio:'pipe', timeout:60000 });
       } catch (error) {
         const detail = String(error.stderr || '').match(/\b(?:code|SQLSTATE)\s*:\s*['"]?([0-9A-Z]{5})/i);
-        throw new Error('Staging offer migration failed' + (detail ? ' with SQLSTATE '+detail[1] : ''));
+        throw new Error('Staging membership migration failed' + (detail ? ' with SQLSTATE '+detail[1] : ''));
       }
     }
     const version = await one(pg, 'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    check(version.name==='1000000000010_offer_catalog','Unexpected staging migration version');
+    check(version.name==='1000000000011_store_memberships','Unexpected staging migration version');
+    await pg.query('GRANT SELECT, INSERT, UPDATE, DELETE ON user_store_memberships TO pos_runtime');
+    console.log(JSON.stringify({check:'membership-migration',version:version.name}));
+    await pause(120000);
     const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price
       FROM stores s JOIN stock_balances b ON b.store_id=s.id JOIN products p ON p.id=b.product_id
       WHERE s.name='Render staging synthetic store' AND p.name='Synthetic cable'`);
@@ -105,8 +108,11 @@ async function kickoff() {
     const qty = () => one(pg,'SELECT quantity FROM stock_balances WHERE store_id=$1 AND product_id=$2',[fixture.store_id,fixture.product_id]);
     phase='create synthetic staff';
     const admin = await one(pg, "SELECT id FROM users WHERE username='stage-synthetic-admin' AND role='admin'");
-    const cashier = await seed(pg,'stage-synthetic-cashier','cashier',fixture.store_id);
+    const cashier = await seed(pg,'stage-membership-cashier','cashier',fixture.store_id);
     actors.push(cashier.id);
+    await pg.query("INSERT INTO user_store_memberships(user_id,store_id,role) VALUES($1,$2,'cashier') ON CONFLICT DO NOTHING",[cashier.id,fixture.store_id]);
+    const foreignStore = await one(pg, "SELECT id FROM stores WHERE is_active AND id<>$1 ORDER BY id LIMIT 1", [fixture.store_id]);
+    check(foreignStore,'The validation needs a second active store');
     browser = await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
 
     phase='cashier sign-in and role separation';
@@ -116,7 +122,12 @@ async function kickoff() {
     expectStatus(await login(page,cashier),200);
     await page.waitForURL('**/pos');
     const self=await api(page,'/auth/me');
-    check(self.status===200 && self.body.data?.role==='cashier','Cashier identity mismatch');
+    check(self.status===200 && self.body.data?.role==='cashier' && self.body.data?.storeId===fixture.store_id,'Cashier membership mismatch');
+    const stores = await api(page,'/stores');
+    check(stores.status===200 && stores.body.data?.length===1 && stores.body.data[0].id===fixture.store_id,'Cashier observed stores outside their membership');
+    const denied = await api(page,'/sessions',{headers:{'X-Store-Id':String(foreignStore.id)}});
+    check(denied.status===403 && denied.body.code==='STORE_ACCESS_DENIED','Foreign store selection was not denied');
+    checks.push('membership scoped store list and denied unassigned store');
     const forbidden=await api(page,'/customer-validation');
     check(forbidden.status===403,'Cashier could access admin-only KYC queue');
     checks.push('cashier sign-in and admin route restriction');
