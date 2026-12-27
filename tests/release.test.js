@@ -1,0 +1,278 @@
+'use strict';
+
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const request = require('supertest');
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const { authenticator } = require('otplib');
+const { configure, verify } = require('./test-database');
+// The setup connection owns fixtures. Route requests can use the separate application role.
+const { Pool } = require('pg');
+const fixtures = new Pool(configure());
+if (process.env.TEST_RUNTIME_PASSWORD) {
+  process.env.DB_USER = 'pos_runtime';
+  process.env.DB_PASSWORD = process.env.TEST_RUNTIME_PASSWORD;
+}
+process.env.REQUIRE_ADMIN_TOTP = 'true';
+process.env.POOL_AUTO_RECONCILE = 'false';
+const db = require('../src/config/db');
+const { signAccessToken } = require('../src/utils/jwt');
+const { eventSummary, redact } = require('../src/utils/privacy');
+const { errorHandler } = require('../src/middleware/errorHandler');
+const inv = require('../src/services/inventoryService');
+
+const received = Promise.withResolvers();
+const confirm = Promise.withResolvers();
+let charges = 0;
+// Replace only the external transport before the router imports it.
+require('../src/services/ooredooService').callOoredooApi = async () => {
+  charges++;
+  received.resolve();
+  await confirm.promise;
+  return { status: 200, data: { code: 0, message: 'Synthetic confirmation' } };
+};
+const app = express();
+app.use(express.json());
+for (const [route, file] of Object.entries({
+  products: 'products', customers: 'customers', sales: 'sales', users: 'users', auth: 'auth', inventory: 'inventory',
+  advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation',
+})) app.use('/' + route, require('../src/routes/' + file + 'Routes'));
+app.use(errorHandler);
+
+let cashier, other, admin, importer, shift, product;
+const tag = randomUUID().slice(0, 8);
+const password = randomUUID();
+const one = async (sql, args=[]) => (await fixtures.query(sql, args)).rows[0];
+const call = (who, method, url) => request(app)[method](url).set('Authorization', 'Bearer ' + signAccessToken(who));
+async function actor(name, role, store) {
+  const user = await one(`INSERT INTO users(username,full_name,password_hash,role,store_id)
+    VALUES($1,$2,$3,$4,$5) RETURNING *`, [name+tag, name, await bcrypt.hash(password, 4), role, store]);
+  await db.query("INSERT INTO refresh_tokens(user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 hour')", [user.id,randomUUID()]);
+  return user;
+}
+before(async () => {
+  await verify(fixtures);
+  await verify(db.pool);
+  if (process.env.TEST_RUNTIME_PASSWORD) {
+    const {rows:[login]} = await db.query("SELECT current_user AS name, has_table_privilege('pgmigrations','UPDATE') AS migrator");
+    assert.deepEqual(login, { name: 'pos_runtime', migrator: false });
+  }
+  const store = await one("SELECT id FROM stores WHERE name='Inventory test store'");
+  assert.ok(store, 'Run npm run test:db:prepare on an empty database.');
+  const second = await one('INSERT INTO stores(name) VALUES($1) RETURNING id', ['Other '+tag]);
+  cashier = await actor('first','cashier',store.id);
+  other = await actor('second','cashier',second.id);
+  admin = await actor('manager','admin',null);
+  importer = await actor('importer','admin',null);
+  shift = await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,40) RETURNING id',[cashier.id,store.id]);
+  product = await one(`INSERT INTO products(name,price,real_price,category_id)
+    SELECT $1,150,90,id FROM product_categories WHERE name='Inventory test category' RETURNING id`,['Fixture '+tag]);
+  await inv.tx(c => inv.createAdjustment(c,admin.id,{store_id:store.id,adjustment_type:'found',
+    reason:'Test opening stock',idempotency_key:randomUUID(),items:[{product_id:product.id,quantity_delta:2}]}));
+});
+after(async () => { confirm.resolve(); await Promise.all([db.pool.end(),fixtures.end()]); });
+
+test('delayed provider, lost POS confirmation and retry produce one charge, sale, movement and receipt', async () => {
+  const key = randomUUID();
+  const send = () => call(cashier,'post','/sales/proxy/nbservice').set('Idempotency-Key',key).send({msg:'synthetic'});
+  const first = send().then(r=>r);
+  await Promise.race([received.promise, first.then(r => { throw new Error('Unexpected provider status '+r.status); })]);
+  const waiting = await send();
+  assert.equal(waiting.body.code, 'OPERATION_PENDING');
+  confirm.resolve();
+  assert.equal((await first).status,200);
+  assert.equal((await send()).body.code,0);
+  assert.equal(charges,1);
+
+  await db.query("INSERT INTO sim_balances(owner_type,owner_id,quantity) VALUES('store',$1,2) ON CONFLICT (owner_type,owner_id) DO UPDATE SET quantity=sim_balances.quantity+2",[cashier.store_id]);
+  const simQty = async () => (await one("SELECT quantity FROM sim_balances WHERE owner_type='store' AND owner_id=$1",[cashier.store_id])).quantity;
+  const beforeQty = await simQty();
+  const id = randomUUID();
+  const body = { session_id:shift.id, items:[{type:'storm',amount:75,is_sim_swap:true}] };
+  const checkout = () => call(cashier,'post','/sales/batch').set('Idempotency-Key',id).send(body);
+  const [left,right] = await Promise.all([checkout(),checkout()]);
+  assert.equal(left.status,201,left.body.message);
+  assert.equal(right.status,201,right.body.message);
+  assert.deepEqual(left.body.data,right.body.data);
+  const check = await call(cashier,'get','/sales/operations/'+id);
+  assert.equal(check.body.result.ticket_id,left.body.data.ticket_id);
+  await call(other,'get','/sales/operations/'+id).expect(404);
+  await call(cashier,'post','/sales/batch').set('Idempotency-Key',id)
+    .send({ ...body, items:[{type:'storm',amount:75}] }).expect(409);
+  assert.equal(await simQty(),beforeQty-1);
+  assert.equal((await one('SELECT count(*)::int n FROM session_storm_entries WHERE session_id=$1',[shift.id])).n,1);
+  assert.equal((await one("SELECT count(*)::int n FROM pos_operations WHERE cashier_id=$1 AND kind='batch' AND finished_at IS NOT NULL",[cashier.id])).n,1);
+});
+
+test('concurrent accessory checkout has one stock movement and one sale', async () => {
+  const key = randomUUID();
+  const buy = () => call(cashier,'post','/sales/batch').set('Idempotency-Key',key)
+    .send({ session_id:shift.id, items:[{type:'accessory',product_id:product.id}] });
+  const results = await Promise.all([buy(),buy()]);
+  assert.deepEqual(results.map(r=>r.status),[201,201]);
+  assert.deepEqual(results[0].body.data,results[1].body.data);
+  assert.equal((await one('SELECT count(*)::int n FROM session_accessory_sales WHERE session_id=$1',[shift.id])).n,1);
+  assert.equal((await one('SELECT count(*)::int n FROM stock_movements WHERE product_id=$1 AND quantity_out=1',[product.id])).n,1);
+  assert.equal((await one('SELECT stock_quantity FROM products WHERE id=$1',[product.id])).stock_quantity,1);
+});
+
+test('cashiers can only post to their own shift and return a sale at its store', async () => {
+  const sale = await one('SELECT id FROM session_accessory_sales WHERE session_id=$1',[shift.id]);
+  await call(other,'post','/sales/batch').set('Idempotency-Key',randomUUID()).send({session_id:shift.id,items:[{type:'storm',amount:70}]}).expect(404);
+  const payload = { accessory_sale_id:sale.id, reason:'Fixture return', idempotency_key:randomUUID() };
+  await call(other,'post','/inventory/customer-returns').send(payload).expect(404);
+  await call(cashier,'post','/inventory/customer-returns').send(payload).expect(201);
+  await call(cashier,'get','/inventory/customer-returns').expect(403);
+  await call(admin,'get','/inventory/customer-returns').expect(200);
+});
+
+for (const path of ['/customer-validation','/advances/salary','/users']) {
+  test('staff scope '+path, async () => {
+    const self = await call(cashier,'get',path);
+    if (path === '/users') {
+      assert.equal(self.status,200);
+      assert.deepEqual(self.body.data.map(u=>u.id), [cashier.id]);
+    } else assert.equal(self.status,403);
+    const all = await call(admin,'get',path);
+    assert.equal(all.status,200,all.body.message);
+  });
+}
+
+test('cashier and manager CSV exports separate personal and admin totals', async () => {
+  const today = (await one("SELECT to_char(current_date,'YYYY-MM-DD') AS day")).day;
+  const path = '/reports/range/export.csv?from='+today+'&to='+today;
+  for(const who of [cashier, other, admin]) {
+    const csv = await call(who,'get',path);
+    assert.equal(csv.status,200,csv.body.message);
+    assert.match(csv.text,/Total Billed Revenue/);
+    if (who === other) assert.match(csv.text,/Storm Revenue \(DZD\);0\.00/);
+    if (who === cashier) assert.match(csv.text,/Storm Revenue \(DZD\);75\.00/);
+    assert.equal(csv.text.includes('Net Profit (DZD)'), who===admin);
+    assert.ok(!csv.text.includes(who.password_hash));
+  }
+});
+
+test('admin MFA enrollment and authorized reset are audited', async () => {
+  const login = await request(app).post('/auth/login').send({username:admin.username,password});
+  assert.equal(login.status,200,login.body.message);
+  const challenge = login.body.data;
+  assert.equal(challenge.stage,'totp_enroll');
+  const verifyResponse = await request(app).post('/auth/mfa/totp/verify').send({
+    challengeToken:challenge.challengeToken, code:authenticator.generate(challenge.totpSetup.secret),
+  });
+  assert.equal(verifyResponse.status,200,verifyResponse.body.message);
+  const route='/users/'+admin.id+'/reset-mfa';
+  await call(cashier,'post',route).expect(403);
+  await call(admin,'post',route).expect(200);
+  const events=await fixtures.query("SELECT description FROM audit_logs WHERE record_id=$1 AND table_name='users' AND action='UPDATE'",[admin.id]);
+  assert.ok(events.rows.some(r=>r.description==='Authenticator enrolled'));
+  assert.ok(events.rows.some(r=>r.description.startsWith('Authenticator reset')));
+  assert.ok(!JSON.stringify(events.rows).includes(challenge.totpSetup.secret));
+});
+
+test('diagnostic and audit snapshots exclude private fixture fields', () => {
+  const raw={role:'cashier',nested:{password:'fixture',identity_document:'fixture',otp:'fixture',phone:'fixture',refreshToken:'fixture'}};
+  assert.deepEqual(redact(raw),{role:'cashier',nested:{}});
+  assert.doesNotMatch(JSON.stringify(eventSummary({request:raw,extra:raw},{originalException:new Error('fixture')})),/fixture/);
+});
+
+const xlsx = require('xlsx');
+const { csvRow, csvText } = require('../src/utils/csv');
+const { readImport } = require('../src/utils/spreadsheet');
+
+function book(values, bookType='xlsx') {
+  const workbook = xlsx.utils.book_new();
+  xlsx.utils.book_append_sheet(workbook, xlsx.utils.aoa_to_sheet(values), 'Data');
+  return xlsx.write(workbook, { type: 'buffer', bookType });
+}
+function upload(kind, input, name, ref, who=importer) {
+  const req = call(who, 'post', '/' + kind + '/bulk-upload');
+  if (ref) req.field('delivery_reference', ref);
+  return req.attach('file', Buffer.from(input), name);
+}
+
+test('product import counts incomplete rows and posts one adjustment across concurrent retries', async () => {
+  const name = 'Sheet ' + tag;
+  const sheet = book([['Name','Stock','SellingPrice','Category'],
+    [name,3,22.50,'Test'], [null,null,null,'Incomplete']]);
+  await upload('products',sheet,'test.xlsx',null,cashier).expect(403);
+  const both = await Promise.all([upload('products',sheet,'a.xlsx'),upload('products',sheet,'b.xlsx')]);
+  for (const response of both) assert.equal(response.status,200,response.body.message);
+  assert.deepEqual(both.find(r=>!r.body.data.replayed).body.data,{accepted:1,skipped:1,rejected:0});
+  assert.deepEqual(both.find(r=>r.body.data.replayed).body.data,{accepted:0,skipped:2,rejected:0,replayed:true});
+  const balance = () => one('SELECT stock_quantity AS units, (SELECT count(*)::int FROM stock_movements WHERE product_id=p.id) AS moves FROM products p WHERE name=$1',[name]);
+  assert.deepEqual(await balance(), {units:3,moves:1});
+
+  const ref = 'second-' + tag;
+  await upload('products',sheet,'second.xlsx',ref).expect(200);
+  const repeated = await upload('products',sheet,'renamed.xlsx',ref).expect(200);
+  assert.equal(repeated.body.data.replayed,true);
+  await upload('products','Name,Stock\n' + name + ',5','other.csv',ref).expect(409);
+  assert.deepEqual(await balance(), {units:6,moves:2});
+});
+
+test('invalid stock and late serialized-product errors roll back the file and its receipt', async () => {
+  const item = 'Should roll back ' + tag;
+  const serial = 'Serial ' + tag;
+  await fixtures.query('INSERT INTO products(name,price,real_price,category_id,track_serial) SELECT $1,40,20,category_id,true FROM products WHERE id=$2',[serial,product.id]);
+  const snapshot = () => one('SELECT (SELECT COUNT(*)::int FROM product_imports) AS receipts, (SELECT COUNT(*)::int FROM stock_movements) AS moves, (SELECT COUNT(*)::int FROM products WHERE name=$1) AS created',[item]);
+  const before = await snapshot();
+  for (const amount of ['-1','2.5','5units','2']) {
+    const response = await upload('products','Name;Stock\r\n'+item+';4\r\n'+serial+';'+amount,'stock.csv','bad-'+tag);
+    assert.equal(response.status,400,response.body.message);
+    const { accepted, skipped, rejected } = response.body;
+    assert.deepEqual({accepted,skipped,rejected},{accepted:0,skipped:0,rejected:2});
+    assert.deepEqual(await snapshot(),before);
+  }
+});
+
+test('customer CSV keeps leading zeros, quoted separators, Unicode aliases and points across XLS updates', async () => {
+  const phone = '00' + parseInt(tag,16).toString().padStart(10,'0');
+  const csv = '\ufeffTéléphone;Prénom;Notes;Points\r\n'+phone+';Test;"One; ""two""";9\r\n;Incomplete;;';
+  await upload('customers',csv,'contacts.csv',null,cashier).expect(403);
+  const first = await upload('customers',csv,'contacts.csv');
+  assert.equal(first.status,200,first.body.message);
+  assert.deepEqual(first.body.data,{accepted:1,skipped:1,rejected:0});
+  const sheet = book([['رقم الهاتف','الاسم'],[phone,'Updated']],'xls');
+  await upload('customers',sheet,'updates.xls').expect(200);
+  const latest = () => one('SELECT first_name,notes,available_points::int AS points FROM customers WHERE phone_number=$1',[phone]);
+  assert.deepEqual(await latest(),{first_name:'Updated',notes:'One; "two"',points:9});
+  const bad = await upload('customers','phone,first_name\n'+phone+',Discard\ninvalid,Rejected','invalid.csv').expect(400);
+  assert.equal(bad.body.rejected,2);
+  assert.equal((await latest()).first_name,'Updated');
+});
+
+test('enforces headers, duplicate checks, formulas and 500-row import boundary', () => {
+  const parse = body => readImport({originalname:'data.csv',buffer:Buffer.from(body)},'products');
+  const rows = Array.from({length:500},(_,i)=>'Product '+i+',1');
+  const valid = 'Name,Stock\n'+rows.join('\n');
+  assert.equal(parse(valid).counts.accepted,500);
+  for (const body of [valid+'\nExtra,1','Other,Stock\nA,1','Name,Name\nA,B','Name,Stock\nA,2\na,3']) {
+    assert.throws(()=>parse(body),{code:'INVALID_IMPORT'});
+  }
+  const formula = book([['Name','Stock'],['Example',{t:'n',v:2,f:'1+1'}]]);
+  assert.throws(()=>readImport({originalname:'test.xlsx',buffer:formula},'products'),{code:'INVALID_IMPORT'});
+});
+
+test('CSV output keeps text literal, delimiters quoted and signed totals numeric', () => {
+  assert.equal(csvRow([csvText('-12.50'), csvText('123456')]), "'-12.50;'123456");
+  assert.equal(csvRow(['=1+2','  +123','@alias','-item','00123','A; "B"','-12.50']),
+    "'=1+2;'+123;'@alias;'-item;'00123;\"A; \"\"B\"\"\";-12.50");
+});
+
+test('rejects unkeyed batch and provider requests before creating any operation', async () => {
+  const operations = () => one('SELECT count(*)::int AS n FROM pos_operations');
+  const before = await operations();
+  const providerCalls = charges;
+  for (const [path, body] of [
+    ['/sales/batch', { session_id: shift.id, items: [{ type: 'storm', amount: 70 }] }],
+    ['/sales/proxy/nbservice', { msg: 'synthetic' }],
+  ]) {
+    const response = await call(cashier, 'post', path).send(body).expect(400);
+    assert.equal(response.body.code, 'OPERATION_KEY_REQUIRED');
+  }
+  assert.deepEqual(await operations(), before);
+  assert.equal(charges, providerCalls);
+});

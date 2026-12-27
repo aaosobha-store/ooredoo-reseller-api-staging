@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Environment variables (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Build & test coverage
+dist/
+coverage/
+
+# Logs & runtime files
+*.log
+npm-debug.log*
+files/
+src/logs/*.log
+
+# Database dumps & scratch SQL files (keep database/schema.sql tracked!)
+*.sql
+!database/schema.sql
+!database/inventory.sql
+!scripts/runtime-grants.sql
+*.dump
+*.bak
+
+# Cloudflare Tunnel credentials
+*.pem
+*credentials*.json
+
+# Local scratch & temporary files
+trash
+gemini chat
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+*.swp

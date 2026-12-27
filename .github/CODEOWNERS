@@ -1,0 +1,4 @@
+# Lockfile and workflow review
+/package.json @aaosobha-store
+/package-lock.json @aaosobha-store
+/.github/ @aaosobha-store
