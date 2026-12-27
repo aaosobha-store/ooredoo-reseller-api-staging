@@ -2,13 +2,15 @@ services:
   - type: web
     name: ooredoo-staging-api
     repo: https://github.com/aaosobha-store/ooredoo-reseller-api-staging
-    branch: main
+    branch: render-staging-plan
     runtime: docker
     plan: free
     region: frankfurt
     autoDeployTrigger: 'off'
     healthCheckPath: /health
+    dockerCommand: node scripts/render-staging-start.cjs
     envVars:
+      - fromGroup: ooredoo-staging-runtime
       - key: NODE_ENV
         value: production
       - key: POOL_AUTO_RECONCILE
@@ -25,18 +27,18 @@ services:
           property: database
       - key: DB_USER
         value: pos_runtime
-      - key: DB_PASSWORD
-        sync: false
       - key: JWT_ACCESS_SECRET
         generateValue: true
       - key: JWT_REFRESH_SECRET
         generateValue: true
       - key: MFA_SECRET
-        sync: false
+        generateValue: true
       - key: MFA_ENCRYPTION_KEY
-        sync: false
+        generateValue: true
+      - key: TRUST_PROXY_HOPS
+        value: '1'
       - key: CORS_ORIGIN
-        sync: false
+        value: https://ooredoo-staging-pos.onrender.com
 
   - type: web
     name: ooredoo-staging-pos
@@ -48,9 +50,9 @@ services:
     staticPublishPath: ./dist
     envVars:
       - key: VITE_API_URL
-        sync: false
+        value: https://ooredoo-staging-api.onrender.com/api
       - key: POS_APPROVED_API_ORIGIN
-        sync: false
+        value: https://ooredoo-staging-api.onrender.com
     routes:
       - type: rewrite
         source: /*
@@ -69,10 +71,32 @@ services:
         name: Content-Security-Policy-Report-Only
         value: "default-src 'self'; connect-src 'self' https://ooredoo-staging-api.onrender.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
 
+  - type: web
+    name: ooredoo-staging-rehearsal
+    repo: https://github.com/aaosobha-store/ooredoo-reseller-api-staging
+    branch: render-staging-plan
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile.rehearsal
+    autoDeployTrigger: 'off'
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: ooredoo-staging-runtime
+      - key: STAGING_ADMIN_DATABASE_URL
+        fromDatabase:
+          name: ooredoo-staging-db
+          property: connectionString
+
+envVarGroups:
+  - name: ooredoo-staging-runtime
+    envVars:
+      - key: DB_PASSWORD
+        generateValue: true
+
 databases:
   - name: ooredoo-staging-db
     plan: free
     region: frankfurt
     postgresMajorVersion: '15'
     ipAllowList: []
-
