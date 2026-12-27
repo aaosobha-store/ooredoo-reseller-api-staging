@@ -101,6 +101,8 @@ async function kickoff() {
     await pg.query('GRANT SELECT, INSERT, UPDATE, DELETE ON store_products TO pos_runtime');
     console.log(JSON.stringify({check:'store-documents-migration',version:version.name}));
     if (last.name === '1000000000012_store_catalog') await pause(120000);
+    await pg.query("SET statement_timeout = '20s'");
+    console.log(JSON.stringify({check:'checkout-runner',phase:'load fixture'}));
     const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price,p.real_price,p.commission_amount,b.avg_cost
       FROM stores s JOIN stock_balances b ON b.store_id=s.id JOIN products p ON p.id=b.product_id
       WHERE s.name='Render staging synthetic store' AND p.name='Synthetic cable'`);
@@ -121,7 +123,9 @@ async function kickoff() {
                     ON CONFLICT(store_id,product_id) DO UPDATE SET price=EXCLUDED.price`,
           [storeId,fixture.product_id,amount,fixture.real_price,fixture.commission_amount]);
     }
-    browser = await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
+    phase='start hosted browser';
+    console.log(JSON.stringify({check:'checkout-runner',phase}));
+    browser = await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,timeout:30000,args:['--no-sandbox','--disable-dev-shm-usage']});
 
     phase='cashier sign-in and role separation';
     const cashierSession=await browser.newContext();
