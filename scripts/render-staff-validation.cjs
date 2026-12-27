@@ -84,6 +84,7 @@ async function kickoff() {
   await pg.connect();
   try {
     await pg.query("SET statement_timeout='20s'");
+    await pause(35000);
     const lock=await one(pg,"SELECT pg_try_advisory_lock(hashtext('render-staging-staff-validation')) AS acquired");
     check(lock.acquired,'Another staging rehearsal is active');
     phase='migration 015';
@@ -100,7 +101,7 @@ async function kickoff() {
     const version=await one(pg,'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
     check(version.name==='1000000000015_store_onboarding','Unexpected migration version');
     console.log(JSON.stringify({check:'store-onboarding-migration',version:version.name}));
-    await pause(105000);
+    await pause(5000);
     phase='prepare synthetic Head Office account';
     const tag=randomBytes(5).toString('hex');
     const syntheticPhone=p=>'+213'+p+String(parseInt(tag,16)%100000000).padStart(8,'0');
@@ -186,6 +187,9 @@ async function kickoff() {
     const qty=()=>one(pg,'SELECT quantity FROM stock_balances WHERE store_id=$1 AND product_id=$2',[store.id,fixture.product_id]);
     const before=await qty();
     assert.equal(before.quantity,1);
+    await headPage.context().close();
+    await adminPage.context().close();
+    console.log(JSON.stringify({check:'ahla-rehearsal-phase',phase:'cashier sign-in'}));
     phase='new cashier signs in and opens register';
     const page=await newPage();
     expectStatus(await login(page,cashier),200);
@@ -197,6 +201,7 @@ async function kickoff() {
     const alternatePage=await newPage();
     expectStatus(await login(alternatePage,secondCashier),200);
     await alternatePage.waitForURL('**/pos');
+    console.log(JSON.stringify({check:'ahla-rehearsal-phase',phase:'two cashier accounts signed in'}));
     const send=(tab,body,key=randomUUID())=>api(tab,'/sales/proxy/nbservice',{method:'POST',body,headers:{'Idempotency-Key':key}});
     const start={service_code:'*580#',session_id:'',msg:'1'};
     check((await send(page,{...start,service_code:'*582#'})).status===400,'Unsupported service code was accepted');
@@ -214,6 +219,8 @@ async function kickoff() {
     const repeated=await send(page,first,idempotencyKey);
     assert.deepEqual(repeated,done);
     checks.push('Two stores used distinct synthetic Ahla accounts and server PINs concurrently; cross-store continuation and client PIN denied; same-key replay matched');
+    await alternatePage.context().close();
+    console.log(JSON.stringify({check:'ahla-rehearsal-phase',phase:'synthetic Ahla checks passed'}));
     phase='open register after Ahla verification';
     const opened=apiResponse(page,'/sessions');
     await page.getByRole('button',{name:/open.*register/i}).click();
@@ -244,13 +251,13 @@ async function kickoff() {
     checks.push('Synthetic register closed');
     return {store:store.id,stockBefore:before.quantity,stockAfter:after.quantity,saleCount:sale.n};
   } finally {
-    if(browser) await browser.close().catch(()=>{});
     if(actors.length){
       await pg.query('UPDATE refresh_tokens SET is_revoked=TRUE,revoked_at=now() WHERE user_id=ANY($1::int[]) AND NOT is_revoked',[actors]);
       await pg.query('UPDATE auth_challenges SET consumed_at=now() WHERE user_id=ANY($1::int[]) AND consumed_at IS NULL',[actors]);
       await pg.query('UPDATE users SET is_active=FALSE WHERE id=ANY($1::int[])',[actors]);
     }
     await pg.end();
+    if(browser) await Promise.race([browser.close().catch(()=>{}),pause(10000)]);
   }
 }
 kickoff().then(result=>{
