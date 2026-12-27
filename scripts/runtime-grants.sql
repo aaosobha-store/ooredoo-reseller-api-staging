@@ -10,4 +10,4 @@ GRANT USAGE ON SCHEMA public TO pos_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO pos_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO pos_runtime;
 REVOKE ALL ON pgmigrations FROM pos_runtime;
-REVOKE UPDATE, DELETE ON audit_logs, stock_movements, product_imports FROM pos_runtime;
+REVOKE UPDATE, DELETE ON audit_logs, stock_movements, product_imports, loyalty_ledger FROM pos_runtime;

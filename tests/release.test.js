@@ -39,7 +39,7 @@ app.use(express.json());
 for (const [route, file] of Object.entries({
   products: 'products', customers: 'customers', sales: 'sales', users: 'users', auth: 'auth', inventory: 'inventory',
   advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation', stores: 'store', sessions: 'sessions',
-  purchases: 'purchases',
+  purchases: 'purchases', settings: 'settings',
 })) app.use('/api/' + route, require('../src/routes/' + file + 'Routes'));
 app.use(errorHandler);
 
@@ -77,6 +77,53 @@ before(async () => {
     reason:'Test opening stock',idempotency_key:randomUUID(),items:[{product_id:product.id,quantity_delta:2}]}));
 });
 after(async () => { confirm.resolve(); await Promise.all([db.pool.end(),fixtures.end()]); });
+
+test('customers, loyalty rules and linked checkout stay within the selected store', async () => {
+  const buyer = await actor('customer-buyer','cashier',cashier.store_id);
+  const register = await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[buyer.id,buyer.store_id]);
+  const item = await one(`INSERT INTO products(name,price,real_price,category_id)
+    SELECT $1,150,90,id FROM product_categories WHERE name='Inventory test category' RETURNING id`,['Loyalty '+tag]);
+  await inv.tx(c => inv.createAdjustment(c,admin.id,{store_id:buyer.store_id,adjustment_type:'found',
+    reason:'Loyalty test stock',idempotency_key:randomUUID(),items:[{product_id:item.id,quantity_delta:2}]}));
+  const form = { phone_number:'0555'+String(buyer.id).padStart(6,'0'), first_name:'Synthetic',
+    last_name:'Customer', address:'Test', profession:'Test' };
+  const a = await call(buyer,'post','/customers').send(form).expect(201);
+  const b = await call(other,'post','/customers').send({...form,first_name:'Other'}).expect(201);
+  const originalRules = await call(buyer,'get','/settings/loyalty').expect(200);
+  await call(storeAdmin,'patch','/settings/loyalty').send({point_to_dzd_value:2}).expect(200);
+  const otherRules = await call(other,'get','/settings/loyalty').expect(200);
+  assert.equal(otherRules.body.data.point_to_dzd_value,2);
+  assert.equal((await call(buyer,'get','/settings/loyalty').expect(200)).body.data.point_to_dzd_value,
+    originalRules.body.data.point_to_dzd_value);
+  await call(storeAdmin,'patch','/settings/loyalty').send({point_to_dzd_value:0}).expect(400);
+  assert.notEqual(a.body.data.id,b.body.data.id);
+  await call(buyer,'post','/customers').send(form).expect(409);
+  await call(other,'get','/customers/'+a.body.data.id).expect(404);
+  await call(other,'patch','/customers/'+a.body.data.id).send({first_name:'Changed'}).expect(404);
+  await call(other,'get','/customers/'+a.body.data.id+'/loyalty-ledger').expect(404);
+  const lookup = await call(other,'get','/customers/lookup?phone='+form.phone_number).expect(200);
+  assert.equal(lookup.body.data.id,b.body.data.id);
+  await call(buyer,'post','/customers/'+a.body.data.id+'/adjust-points').send({points:1000,reason:'test'}).expect(403);
+  await call(storeAdmin,'post','/customers/'+a.body.data.id+'/adjust-points').send({points:1000,reason:'test'}).expect(404);
+  const checkout = id => call(buyer,'post','/sales/batch').set('Idempotency-Key',randomUUID())
+    .send({session_id:register.id,customer_id:id,items:[{type:'accessory',product_id:item.id}]});
+  await checkout(b.body.data.id).expect(404);
+  const sale = await checkout(a.body.data.id).expect(201);
+  assert.ok(sale.body.data.points_earned > 0);
+  const balance = await call(buyer,'get','/customers/'+a.body.data.id).expect(200);
+  assert.equal(balance.body.data.available_points,sale.body.data.points_earned);
+  const ledger = await call(buyer,'get','/customers/'+a.body.data.id+'/loyalty-ledger').expect(200);
+  assert.ok(ledger.body.data.some(row=>row.transaction_type==='earn'));
+  const line = await one('SELECT id FROM session_accessory_sales WHERE session_id=$1 AND customer_id=$2',[register.id,a.body.data.id]);
+  const payload = {accessory_sale_id:line.id,reason:'Synthetic return',idempotency_key:randomUUID()};
+  await call(buyer,'post','/inventory/customer-returns').send(payload).expect(201);
+  await call(buyer,'post','/inventory/customer-returns').send(payload).expect(200);
+  const reversed = await call(buyer,'get','/customers/'+a.body.data.id).expect(200);
+  assert.equal(reversed.body.data.available_points,0);
+  const foreign = await db.asUser({id:other.id,role:'cashier',storeId:other.store_id,isSuperuser:false},
+    ()=>db.query('SELECT id FROM customers WHERE id=$1',[a.body.data.id]));
+  assert.equal(foreign.rowCount,0);
+});
 
 test('store staff cannot call the shared provider and retrying a sale returns one receipt', async () => {
   const key = randomUUID();
@@ -289,14 +336,15 @@ test('customer CSV keeps leading zeros, quoted separators, Unicode aliases and p
   const phone = '00' + parseInt(tag,16).toString().padStart(10,'0');
   const csv = '\ufeffTéléphone;Prénom;Notes;Points\r\n'+phone+';Test;"One; ""two""";9\r\n;Incomplete;;';
   await upload('customers',csv,'contacts.csv',null,cashier).expect(403);
-  const first = await upload('customers',csv,'contacts.csv');
+  await upload('customers',csv,'contacts.csv',null,importer).expect(403);
+  const first = await upload('customers',csv,'contacts.csv',null,storeAdmin);
   assert.equal(first.status,200,first.body.message);
   assert.deepEqual(first.body.data,{accepted:1,skipped:1,rejected:0});
   const sheet = book([['رقم الهاتف','الاسم'],[phone,'Updated']],'xls');
-  await upload('customers',sheet,'updates.xls').expect(200);
+  await upload('customers',sheet,'updates.xls',null,storeAdmin).expect(200);
   const latest = () => one('SELECT first_name,notes,available_points::int AS points FROM customers WHERE phone_number=$1',[phone]);
   assert.deepEqual(await latest(),{first_name:'Updated',notes:'One; "two"',points:9});
-  const bad = await upload('customers','phone,first_name\n'+phone+',Discard\ninvalid,Rejected','invalid.csv').expect(400);
+  const bad = await upload('customers','phone,first_name\n'+phone+',Discard\ninvalid,Rejected','invalid.csv',null,storeAdmin).expect(400);
   assert.equal(bad.body.rejected,2);
   assert.equal((await latest()).first_name,'Updated');
 });

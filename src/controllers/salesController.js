@@ -39,14 +39,13 @@ const applyLoyaltyRules = async (
 ) => {
   if (!customerId) return { discountValue: 0, pointsEarned: 0, pointsRedeemed: 0, newBalance: 0 };
 
-  const { skipMinRedeemCheck = false, suppressVisitBonus = false } = options;
-
-  const { rows: sRows } = await client.query('SELECT key, value FROM loyalty_settings');
+  const { skipMinRedeemCheck = false, suppressVisitBonus = false, storeId } = options;
+  if (!storeId) throw AppError.badRequest('Select a store for loyalty.', 'STORE_REQUIRED');
+  const { rows: sRows } = await client.query('SELECT key, value FROM store_loyalty_settings WHERE store_id=$1', [storeId]);
   const settings = sRows.reduce((acc, row) => ({ ...acc, [row.key]: parseFloat(row.value) }), {});
-
-  const { rows: cRows } = await client.query(`SELECT * FROM customers WHERE id = $1 FOR UPDATE`, [customerId]);
+  const { rows: cRows } = await client.query(`SELECT * FROM customers WHERE id = $1 AND store_id=$2 FOR UPDATE`, [customerId, storeId]);
   const customer = cRows[0];
-  if (!customer) return { discountValue: 0, pointsEarned: 0, pointsRedeemed: 0, newBalance: 0 };
+  if (!customer) throw AppError.notFound('Customer not found in this store.');
 
   const ptVal = settings.point_to_dzd_value ?? 1;
   const minRedeem = settings.min_points_to_redeem ?? 600;
@@ -124,7 +123,8 @@ const applyLoyaltyRules = async (
   if (customer.referred_by && !customer.referral_rewarded && amountSpent > 0) {
     const refBonus = settings.referral_bonus_points ?? 25;
     if (refBonus > 0) {
-      await client.query(`UPDATE customers SET available_points = available_points + $1, lifetime_points = lifetime_points + $1 WHERE id = $2`, [refBonus, customer.referred_by]);
+      const referral = await client.query(`UPDATE customers SET available_points = available_points + $1, lifetime_points = lifetime_points + $1 WHERE id = $2 AND store_id=$3`, [refBonus, customer.referred_by, storeId]);
+      if (!referral.rowCount) throw AppError.conflict('Referral requires store reconciliation.', 'REFERRAL_RECONCILIATION');
       await client.query(`INSERT INTO loyalty_ledger (customer_id, points, transaction_type, description) VALUES ($1, $2, 'bonus_referral', $3)`, [customer.referred_by, refBonus, `Referral bonus (${customer.first_name} ${customer.last_name})`]);
       await client.query(`UPDATE customers SET referral_rewarded = TRUE WHERE id = $1`, [customer.id]);
     }
@@ -410,9 +410,10 @@ const recordBatchSale = asyncHandler(async (req, res) => {
 
   const customerId = req.body.customer_id ? parseId(req.body.customer_id, 'customer_id') : null;
   const totalRequestedPoints = req.body.points_redeemed ? Math.max(0, parseFloat(req.body.points_redeemed) || 0) : 0;
-  if (req.user.storeId && (customerId || totalRequestedPoints)) {
-    throw AppError.forbidden('Customer-linked checkout is unavailable for store-scoped accounts.', 'STORE_SCOPE_REQUIRED');
+  if ((customerId || totalRequestedPoints) && !req.user.storeId) {
+    throw AppError.badRequest('Select the checkout store for customer-linked sales.', 'STORE_REQUIRED');
   }
+  if (totalRequestedPoints && !customerId) throw AppError.badRequest('Select a customer to redeem points.');
 
 
   const result = await db.withTransaction(async (client) => {
@@ -421,7 +422,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
     const session = await resolveActiveSession(sessionId, req.user.id, client, req.user.storeId);
     const storeId = session.store_id;
 
-    const { rows: sRows } = await client.query('SELECT key, value FROM loyalty_settings');
+    const { rows: sRows } = await client.query('SELECT key, value FROM store_loyalty_settings WHERE store_id=$1', [storeId]);
     const loyaltySettings = sRows.reduce((acc, row) => ({ ...acc, [row.key]: parseFloat(row.value) }), {});
     const ptVal = loyaltySettings.point_to_dzd_value ?? 1;
     const minRedeem = loyaltySettings.min_points_to_redeem ?? 600;
@@ -434,7 +435,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
     let alreadyVisitedToday = false;
 
     if (customerId) {
-      const { rows: cRows } = await client.query(`SELECT * FROM customers WHERE id = $1 FOR UPDATE`, [customerId]);
+      const { rows: cRows } = await client.query(`SELECT * FROM customers WHERE id = $1 AND store_id=$2 FOR UPDATE`, [customerId, storeId]);
       if (!cRows[0]) throw AppError.notFound('Customer not found.');
       customer = cRows[0];
       customerName = `${customer.first_name} ${customer.last_name}`;
@@ -449,26 +450,10 @@ const recordBatchSale = asyncHandler(async (req, res) => {
       }
 
       const { rows: visitRows } = await client.query(
-        `SELECT 
-           EXISTS (
-             SELECT 1 FROM (
-               SELECT sold_at FROM session_sim_sales WHERE customer_id = $1 AND is_voided = FALSE
-               UNION ALL
-               SELECT sold_at FROM session_accessory_sales WHERE customer_id = $1 AND is_voided = FALSE
-             ) p
-             WHERE date_trunc('month', p.sold_at) = date_trunc('month', NOW())
-               AND p.sold_at::date < CURRENT_DATE
-           ) AS has_prior_month_visit,
-           EXISTS (
-             SELECT 1 FROM (
-               SELECT sold_at FROM session_sim_sales WHERE customer_id = $1 AND is_voided = FALSE
-               UNION ALL
-               SELECT sold_at FROM session_accessory_sales WHERE customer_id = $1 AND is_voided = FALSE
-             ) p
-             WHERE p.sold_at::date = CURRENT_DATE
-           ) AS already_visited_today`,
-        [customer.id]
-      );
+        `SELECT date_trunc('month',last_qualifying_visit_at)=date_trunc('month',now())
+                  AND last_qualifying_visit_at::date < current_date AS has_prior_month_visit,
+                last_qualifying_visit_at::date=current_date AS already_visited_today
+           FROM customers WHERE id=$1 AND store_id=$2`, [customer.id,storeId]);
       hadPriorMonthVisit = Boolean(visitRows[0]?.has_prior_month_visit);
       alreadyVisitedToday = Boolean(visitRows[0]?.already_visited_today);
     }
@@ -535,6 +520,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
 
         const loyaltyRes = customerId
           ? await applyLoyaltyRules(client, customerId, 'sim', baseSellingPrice, ptsForLine, {
+              storeId,
               skipMinRedeemCheck: true,
               suppressVisitBonus: true,
             })
@@ -644,6 +630,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
 
         const loyaltyRes = customerId
           ? await applyLoyaltyRules(client, customerId, 'storm', baseSellingPrice, ptsForLine, {
+              storeId,
               skipMinRedeemCheck: true,
               suppressVisitBonus: true,
             })
@@ -733,6 +720,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
 
         const loyaltyRes = customerId
           ? await applyLoyaltyRules(client, customerId, 'accessory', baseSellingPrice, ptsForLine, {
+              storeId,
               skipMinRedeemCheck: true,
               suppressVisitBonus: true,
             })
@@ -799,6 +787,9 @@ const recordBatchSale = asyncHandler(async (req, res) => {
       }
     }
 
+    if (customerId && firstSimOrAccessoryRecord) {
+      await client.query('UPDATE customers SET last_qualifying_visit_at=now() WHERE id=$1 AND store_id=$2', [customerId,storeId]);
+    }
     // Apply same-month returning visit bonus once across the combined SIM + Product spend
     if (
       customerId &&

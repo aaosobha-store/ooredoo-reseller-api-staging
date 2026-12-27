@@ -627,10 +627,7 @@ async function createCustomerReturn(client, userId, body, { storeId: activeStore
   let refundAmount = 0;
   let ptVal = 1;
   if (sale) {
-    const { rows: ptRows } = await client.query(
-      "SELECT COALESCE((SELECT value::numeric FROM loyalty_settings WHERE key = 'point_to_dzd_value'), 1) AS v"
-    );
-    ptVal = parseFloat(ptRows[0]?.v) || 1;
+    ptVal = Number(sale.point_value_snapshot) || 1;
     const salePrice = parseFloat(sale.price_snapshot) || 0;
     const saleLoyaltyPts = parseFloat(sale.loyalty_redeemed_snapshot) || 0;
     const saleLoyaltyDisc = Math.round(saleLoyaltyPts * ptVal * 100) / 100;
@@ -659,6 +656,23 @@ async function createCustomerReturn(client, userId, body, { storeId: activeStore
     ]
   );
   if (sale) {
+    if (sale.customer_id) {
+      const earned = Number(sale.loyalty_earned_snapshot) || 0;
+      const redeemed = Number(sale.loyalty_redeemed_snapshot) || 0;
+      const { rows: [customer] } = await client.query(
+        'SELECT available_points FROM customers WHERE id=$1 AND store_id=$2 FOR UPDATE', [sale.customer_id,storeId]);
+      if (!customer) throw AppError.conflict('Customer requires store reconciliation.', 'CUSTOMER_RECONCILIATION');
+      if (Number(customer.available_points) + redeemed < earned) {
+        throw AppError.conflict('Earned points have been spent. Reconcile loyalty before refunding.', 'LOYALTY_RECONCILIATION');
+      }
+      await client.query(`UPDATE customers SET available_points=available_points+$1-$2,
+        lifetime_points=GREATEST(0,lifetime_points-$2) WHERE id=$3 AND store_id=$4`,
+      [redeemed,earned,sale.customer_id,storeId]);
+      if (earned || redeemed) await client.query(`INSERT INTO loyalty_ledger
+        (customer_id,store_id,points,transaction_type,description,reference_type,reference_id,created_by)
+        VALUES($1,$2,$3,'return_reversal','Product return loyalty reversal','customer_return',$4,$5)`,
+      [sale.customer_id,storeId,redeemed-earned,rows[0].id,userId]);
+    }
     await client.query('UPDATE session_accessory_sales SET returned_at = NOW() WHERE id = $1', [sale.id]);
     if (sale.session_id) {
       // Only rebuild the original session's register_ledger when NO separate current session paid out the cash refund

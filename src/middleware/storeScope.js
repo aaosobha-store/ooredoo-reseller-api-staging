@@ -5,6 +5,7 @@ const AppError = require('../utils/AppError');
 // Every newly enabled route needs an ownership or store-boundary review.
 const storeRoutes = {
   GET: [
+    /^\/api\/customers(?:\/(?:lookup|pop-reminders|[1-9]\d*(?:\/(?:visits|purchases|loyalty-ledger))?))?$/,
     /^\/api\/(?:offers|products)(?:\/(?:categories|[1-9]\d*))?$/,
     /^\/api\/products\/sku-lookup$/,
     /^\/api\/inventory\/serials\/(?:available|resolve)$/,
@@ -16,13 +17,14 @@ const storeRoutes = {
     /^\/api\/settings\/(?:loyalty|receipt-print|barcode-print)$/,
   ],
   POST: [
+    /^\/api\/customers(?:\/bulk-upload|\/[1-9]\d*\/(?:adjust-points|check-in))?$/,
     /^\/api\/sessions(?:\/[1-9]\d*\/close)?$/,
     /^\/api\/sales\/batch$/,
     /^\/api\/purchases(?:\/[1-9]\d*\/(?:confirm|cancel|receive))?$/,
     /^\/api\/inventory\/(?:customer-returns(?:\/[1-9]\d*\/inspect)?|supplier-returns|transfers)$/,
   ],
   PUT: [/^\/api\/products\/[1-9]\d*\/store-listing$/],
-  PATCH: [/^\/api\/purchases\/[1-9]\d*$/],
+  PATCH: [/^\/api\/purchases\/[1-9]\d*$/, /^\/api\/customers\/[1-9]\d*$/, /^\/api\/settings\/loyalty$/],
 };
 
 function checkStoreRoute(req) {
