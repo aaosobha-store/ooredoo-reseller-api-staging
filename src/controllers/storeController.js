@@ -23,6 +23,13 @@ const setMembership = asyncHandler(async (req, res) => {
     );
     if (!user) throw AppError.notFound('User not found.');
     if (user.is_superuser) throw AppError.badRequest('A superuser does not use memberships.');
+    if (role !== 'cashier') {
+      const open = await client.query(
+        "SELECT 1 FROM cashier_sessions WHERE cashier_id=$1 AND store_id=$2 AND status='open'",
+        [userId, storeId]
+      );
+      if (open.rowCount) throw AppError.conflict('Close the open register before changing this membership.', 'OPEN_REGISTER');
+    }
     if (role) {
       const { rows: [store] } = await client.query('SELECT id FROM stores WHERE id=$1 AND is_active', [storeId]);
       if (!store) throw AppError.notFound('Active store not found.');

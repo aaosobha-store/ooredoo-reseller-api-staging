@@ -34,8 +34,6 @@ exports.up = pgm => pgm.sql(`
     USING (EXISTS (SELECT 1 FROM cashier_sessions s WHERE s.id = session_id AND app_store_matches(s.store_id)));
   CREATE POLICY member_store_debts ON session_debts AS RESTRICTIVE
     USING (EXISTS (SELECT 1 FROM cashier_sessions s WHERE s.id = session_id AND app_store_matches(s.store_id)));
-  CREATE POLICY member_store_sim_assignments ON sim_stock_assignments AS RESTRICTIVE
-    USING (EXISTS (SELECT 1 FROM cashier_sessions s WHERE s.id = session_id AND app_store_matches(s.store_id)));
 `);
 
 exports.down = false;

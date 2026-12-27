@@ -98,24 +98,25 @@ const shapeUser = (u) => ({
 });
 
 /** Issue the real session (short-lived access JWT + HttpOnly refresh cookie). */
-const issueSession = async (user, req, res) => {
-  const { rows: [identity] } = await db.query(
-    `SELECT u.is_superuser, u.membership_version, m.role, m.store_id FROM users u
-      LEFT JOIN LATERAL (
-        SELECT m.role, m.store_id FROM user_store_memberships m JOIN stores s ON s.id=m.store_id
-        WHERE m.user_id=u.id AND s.is_active
-        ORDER BY (m.store_id=u.store_id) DESC NULLS LAST, m.store_id LIMIT 1
-      ) m ON TRUE WHERE u.id=$1`, [user.id]
-  );
-  user = { ...user, role: identity.is_superuser ? 'admin' : identity.role,
-    membership_version: identity.membership_version,
-    store_id: identity.is_superuser ? null : identity.store_id };
-  const accessToken = signAccessToken(user);
+const issueSession = async (user, req, res, totpVerified = false) => {
   const rawRefresh  = generateRefreshToken();
   const expiresAt   = refreshTokenExpiresAt();
 
   // One active session per user — matches the shift model
-  await db.withTransaction(async (client) => {
+  const identity = await db.withTransaction(async (client) => {
+    const { rows: [current] } = await client.query(
+      `SELECT u.is_superuser, u.membership_version, u.mfa_totp_required,
+              m.role, m.store_id FROM users u
+        LEFT JOIN LATERAL (
+          SELECT m.role, m.store_id FROM user_store_memberships m JOIN stores s ON s.id=m.store_id
+          WHERE m.user_id=u.id AND s.is_active
+          ORDER BY (m.store_id=u.store_id) DESC NULLS LAST, m.store_id LIMIT 1
+        ) m ON TRUE WHERE u.id=$1 AND u.is_active FOR UPDATE OF u`, [user.id]
+    );
+    if (!current) throw AppError.forbidden('Account is deactivated.', 'ACCOUNT_DISABLED');
+    if (current.mfa_totp_required && !totpVerified) {
+      throw AppError.forbidden('Sign in again to complete authenticator verification.', 'MFA_REQUIRED');
+    }
     await client.query(
       `UPDATE refresh_tokens SET is_revoked = TRUE, revoked_at = NOW()
        WHERE user_id = $1 AND is_revoked = FALSE`,
@@ -126,12 +127,16 @@ const issueSession = async (user, req, res) => {
        VALUES ($1, $2, $3, $4::inet)`,
       [user.id, hashRefreshToken(rawRefresh), expiresAt, req.clientIp || null]
     );
+    return current;
   });
 
+  user = { ...user, role: identity.is_superuser ? 'admin' : identity.role,
+    membership_version: identity.membership_version,
+    store_id: identity.is_superuser ? null : identity.store_id };
   if (res) setRefreshCookie(req, res, rawRefresh, expiresAt);
 
   return {
-    accessToken,
+    accessToken: signAccessToken(user),
     expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '1h',
     user:      shapeUser(user),
   };
@@ -242,7 +247,7 @@ const finishLogin = async (ch, req, res) => {
   if (!rows[0]) throw AppError.forbidden('Account is deactivated. Contact admin.', 'ACCOUNT_DISABLED');
   const user = rows[0];
 
-  const session = await issueSession(user, req, res);
+  const session = await issueSession(user, req, res, ch.need_totp === true);
   audit({
     userId:      user.id,
     action:      'LOGIN',
@@ -604,11 +609,18 @@ const refresh = asyncHandler(async (req, res) => {
   const newExpiresAt   = refreshTokenExpiresAt();
 
   await db.withTransaction(async (client) => {
-    await client.query(
+    const { rows: [current] } = await client.query(
+      'SELECT membership_version FROM users WHERE id=$1 AND is_active FOR UPDATE', [record.user_id]
+    );
+    if (current?.membership_version !== record.membership_version) {
+      throw AppError.unauthorized('Store access changed. Please log in again.', 'SESSION_REVOKED');
+    }
+    const rotated = await client.query(
       `UPDATE refresh_tokens SET is_revoked = TRUE, revoked_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1 AND NOT is_revoked`,
       [record.id]
     );
+    if (!rotated.rowCount) throw AppError.unauthorized('Please log in again.', 'SESSION_REVOKED');
     await client.query(
       `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, ip_address)
        VALUES ($1, $2, $3, $4::inet)`,
