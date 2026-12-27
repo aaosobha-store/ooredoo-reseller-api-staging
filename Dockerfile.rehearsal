@@ -3,7 +3,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-cer
 RUN npm install --prefix /opt/staging-browser --no-package-lock --no-save playwright-core@1.61.1
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --omit=dev
+RUN npm ci --include=dev
 COPY scripts ./scripts
+COPY migrations ./migrations
+COPY database ./database
 USER node
 CMD ["node", "scripts/render-staff-validation.cjs"]
