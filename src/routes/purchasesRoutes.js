@@ -9,6 +9,7 @@ const router = express.Router();
 router.use(authenticate, authorize('admin'));
 
 router.get('/', c.list);
+router.get('/options', c.options);
 router.post('/', c.create);
 router.get('/:id', c.get);
 router.patch('/:id', c.update);                 // drafts only

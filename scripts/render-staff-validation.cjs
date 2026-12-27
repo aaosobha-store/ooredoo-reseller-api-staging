@@ -84,23 +84,23 @@ async function kickoff() {
   try {
     const lock = await one(pg,"SELECT pg_try_advisory_lock(hashtext('render-staging-staff-validation')) AS acquired");
     check(lock.acquired,'Another staff validation is active');
-    phase='verify and apply store catalog migration';
+    phase='verify and apply store document migration';
     const oldSchema = await one(pg, "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='offers'::regclass AND attname='commission_points' AND NOT attisdropped) AS commission, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='offers'::regclass AND attname='loyalty_points' AND NOT attisdropped) AS loyalty");
     console.log(JSON.stringify({check:'checkout-schema-before',...oldSchema}));
     const last = await one(pg, 'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    if (last.name === '1000000000011_store_memberships') {
+    if (last.name === '1000000000012_store_catalog') {
       try {
         execFileSync(process.execPath, ['./node_modules/node-pg-migrate/bin/node-pg-migrate.js','-d','DATABASE_URL','up','1'], { env:{...process.env,DATABASE_URL:url.toString()}, stdio:'pipe', timeout:60000 });
       } catch (error) {
         const detail = String(error.stderr || '').match(/\b(?:code|SQLSTATE)\s*:\s*['"]?([0-9A-Z]{5})/i);
-        throw new Error('Staging catalog migration failed' + (detail ? ' with SQLSTATE '+detail[1] : ''));
+        throw new Error('Staging stock documents migration failed' + (detail ? ' with SQLSTATE '+detail[1] : ''));
       }
     }
     const version = await one(pg, 'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    check(version.name==='1000000000012_store_catalog','Unexpected staging migration version');
+    check(version.name==='1000000000013_store_stock_documents','Unexpected staging migration version');
     await pg.query('GRANT SELECT, INSERT, UPDATE, DELETE ON store_products TO pos_runtime');
-    console.log(JSON.stringify({check:'store-catalog-migration',version:version.name}));
-    if (last.name === '1000000000011_store_memberships') await pause(120000);
+    console.log(JSON.stringify({check:'store-documents-migration',version:version.name}));
+    if (last.name === '1000000000012_store_catalog') await pause(120000);
     const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price,p.real_price,p.commission_amount,b.avg_cost
       FROM stores s JOIN stock_balances b ON b.store_id=s.id JOIN products p ON p.id=b.product_id
       WHERE s.name='Render staging synthetic store' AND p.name='Synthetic cable'`);
@@ -108,7 +108,7 @@ async function kickoff() {
     const qty = () => one(pg,'SELECT quantity FROM stock_balances WHERE store_id=$1 AND product_id=$2',[fixture.store_id,fixture.product_id]);
     phase='create synthetic staff';
     const admin = await one(pg, "SELECT id FROM users WHERE username='stage-synthetic-admin' AND role='admin'");
-    const cashier = await seed(pg,'stage-catalog-cashier','cashier',fixture.store_id);
+    const cashier = await seed(pg,'stage-docs-cashier','cashier',fixture.store_id);
     actors.push(cashier.id);
     await pg.query("INSERT INTO user_store_memberships(user_id,store_id,role) VALUES($1,$2,'cashier') ON CONFLICT DO NOTHING",[cashier.id,fixture.store_id]);
     const foreignName = 'Render staging alternate catalog fixture';

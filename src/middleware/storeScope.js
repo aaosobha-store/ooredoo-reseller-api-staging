@@ -9,6 +9,8 @@ const storeRoutes = {
     /^\/api\/products\/sku-lookup$/,
     /^\/api\/inventory\/serials\/(?:available|resolve)$/,
     /^\/api\/inventory\/(?:stock|valuation|alerts|movements)$/,
+    /^\/api\/inventory\/(?:returnable-sales|customer-returns|supplier-returns|transfers)$/,
+    /^\/api\/purchases(?:\/(?:options|[1-9]\d*))?$/,
     /^\/api\/sessions(?:\/[1-9]\d*(?:\/(?:totals|stock|history))?)?$/,
     /^\/api\/sales\/(?:history\/[1-9]\d*|operations\/[0-9a-f-]+)$/,
     /^\/api\/settings\/(?:loyalty|receipt-print|barcode-print)$/,
@@ -16,8 +18,11 @@ const storeRoutes = {
   POST: [
     /^\/api\/sessions(?:\/[1-9]\d*\/close)?$/,
     /^\/api\/sales\/batch$/,
+    /^\/api\/purchases(?:\/[1-9]\d*\/(?:confirm|cancel|receive))?$/,
+    /^\/api\/inventory\/(?:customer-returns(?:\/[1-9]\d*\/inspect)?|supplier-returns|transfers)$/,
   ],
   PUT: [/^\/api\/products\/[1-9]\d*\/store-listing$/],
+  PATCH: [/^\/api\/purchases\/[1-9]\d*$/],
 };
 
 function checkStoreRoute(req) {

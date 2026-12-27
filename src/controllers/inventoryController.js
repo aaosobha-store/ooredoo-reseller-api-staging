@@ -6,6 +6,7 @@ const { asyncHandler, sendSuccess, sendCreated } = require('../utils/asyncHandle
 const { audit } = require('../utils/audit');
 const inv = require('../services/inventoryService');
 const q = require('../services/inventoryQueries');
+const { boundStore } = require('../utils/storeDocuments');
 
 const created = (res, { duplicate, ...doc }, label) => {
   const [key, value] = Object.entries(doc)[0];
@@ -32,13 +33,7 @@ const updateBrand = asyncHandler(async (req, res) => {
 });
 
 // ── read models (admin) ──────────────────────────────────────────────────────
-function storeInventoryQuery(req) {
-  const storeId = req.user.storeId;
-  if (storeId && req.query.store_id !== undefined && String(req.query.store_id) !== String(storeId)) {
-    throw AppError.forbidden('Switch to the requested store first.', 'STORE_ACCESS_DENIED');
-  }
-  return storeId ? { ...req.query, store_id: storeId } : req.query;
-}
+const storeInventoryQuery = req => boundStore(req, req.query);
 
 const stock = asyncHandler(async (req, res) => sendSuccess(res, await q.stockOverview(storeInventoryQuery(req))));
 const valuation = asyncHandler(async (req, res) => sendSuccess(res, await q.valuation(storeInventoryQuery(req))));
@@ -50,7 +45,6 @@ const serialDetail = asyncHandler(async (req, res) => sendSuccess(res, await q.s
 const serialLookup = asyncHandler(async (req, res) => sendSuccess(res, await q.serialLookup(req.query.code)));
 
 // ── cashier-safe device endpoints (own store, sellable devices only, no cost/supplier data) ──
-const cashierStore = async (userId) => (await db.query('SELECT store_id FROM users WHERE id = $1', [userId])).rows[0]?.store_id;
 const availableSerials = asyncHandler(async (req, res) => {
   const productId = inv.int(req.query.product_id, 'product_id');
   const query = storeInventoryQuery(req);
@@ -92,12 +86,9 @@ const getAdjustment = asyncHandler(async (req, res) => sendSuccess(res, await in
  * or Customer name/phone — including walk-in sales from previous sessions with no customer linked.
  */
 const searchReturnableSales = asyncHandler(async (req, res) => {
-  const storeId = req.user.role === 'admin' && req.query.store_id
-    ? inv.int(req.query.store_id, 'store_id')
-    : await cashierStore(req.user.id);
-  if (req.user.role !== 'admin' && !storeId) {
-    throw AppError.badRequest('No store is assigned to this account.', 'NO_STORE');
-  }
+  const query = storeInventoryQuery(req);
+  const storeId = query.store_id ? inv.int(query.store_id, 'store_id') : null;
+  const showCustomer = !req.user.storeId;
 
   const rawQ = String(req.query.q || '').trim();
   const days = Math.min(Math.max(parseInt(req.query.days || '30', 10) || 30, 1), 365);
@@ -109,6 +100,10 @@ const searchReturnableSales = asyncHandler(async (req, res) => {
 
   const params = [];
   const where = ['sa.is_voided = FALSE', 'sa.returned_at IS NULL'];
+  if (req.user.role === 'cashier') {
+    params.push(req.user.id);
+    where.push(`cs.cashier_id = ${params.length}`);
+  }
 
   if (storeId) {
     params.push(storeId);
@@ -125,9 +120,11 @@ const searchReturnableSales = asyncHandler(async (req, res) => {
     const likeIdx = params.length;
     orClauses.push(
       `sa.product_name_snapshot ILIKE $${likeIdx}`,
-      `sa.category_name_snapshot ILIKE $${likeIdx}`,
-      `COALESCE(c.first_name || ' ' || c.last_name, '') ILIKE $${likeIdx}`,
-      `COALESCE(c.phone_number, '') ILIKE $${likeIdx}`
+      `sa.category_name_snapshot ILIKE ${likeIdx}`
+    );
+    if (showCustomer) orClauses.push(
+      `COALESCE(c.first_name || ' ' || c.last_name, '') ILIKE ${likeIdx}`,
+      `COALESCE(c.phone_number, '') ILIKE ${likeIdx}`
     );
     if (cleanSerial.length >= 4) {
       params.push(`%${cleanSerial}%`);
@@ -162,9 +159,7 @@ const searchReturnableSales = asyncHandler(async (req, res) => {
             ps.imei_1,
             ps.imei_2,
             ps.serial_number,
-            c.id AS customer_id,
-            CASE WHEN c.id IS NOT NULL THEN TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')) ELSE NULL END AS customer_name,
-            c.phone_number AS customer_phone,
+            ${showCustomer ? "c.id AS customer_id, concat_ws(' ',c.first_name,c.last_name) AS customer_name, c.phone_number AS customer_phone," : ''}
             u.full_name AS cashier_name,
             st.name AS store_name
        FROM session_accessory_sales sa
@@ -183,47 +178,10 @@ const searchReturnableSales = asyncHandler(async (req, res) => {
 });
 
 const createCustomerReturn = asyncHandler(async (req, res) => {
-  if (req.user.role !== 'admin') {   // cashiers may only register returns for sales/devices of their own store
-    const mine = await cashierStore(req.user.id);
-    const body = req.body || {};
-    const sid = body.accessory_sale_id ? inv.int(body.accessory_sale_id, 'accessory_sale_id') : null;
-    const serialId = body.serial_id ? inv.int(body.serial_id, 'serial_id') : null;
-    const serialCode = body.serial_code ? String(body.serial_code).trim() : '';
-
-    if (!sid && !serialId && !serialCode) {
-      throw AppError.badRequest('Provide a sale (Ticket #) or device IMEI / serial number for cashier returns.', 'VALIDATION_ERROR');
-    }
-
-    if (sid) {
-      const { rows } = await db.query(
-        'SELECT cs.store_id FROM session_accessory_sales sa JOIN cashier_sessions cs ON cs.id = sa.session_id WHERE sa.id = $1',
-        [sid]
-      );
-      if (!rows[0] || rows[0].store_id !== mine) throw AppError.notFound('Sale not found in your store.');
-    } else {
-      const resolvedId = serialId || (await inv.findSerialByCode(db, serialCode));
-      if (!resolvedId) throw AppError.notFound('Device not found.');
-      const { rows } = await db.query(
-        `SELECT ps.store_id, cs.store_id AS sale_store_id
-           FROM product_serials ps
-           LEFT JOIN session_accessory_sales sa ON sa.id = ps.sale_item_id
-           LEFT JOIN cashier_sessions cs ON cs.id = sa.session_id
-          WHERE ps.id = $1`,
-        [resolvedId]
-      );
-      const effectiveStore = rows[0]?.sale_store_id || rows[0]?.store_id;
-      if (!rows[0] || effectiveStore !== mine) throw AppError.notFound('Device sale not found in your store.');
-    }
-  }
-  const body = { ...(req.body || {}) };
-  if (!body.refund_session_id && req.user.role === 'cashier') {
-    const { rows: openSess } = await db.query(
-      `SELECT id FROM cashier_sessions WHERE cashier_id = $1 AND status = 'open' ORDER BY id DESC LIMIT 1`,
-      [req.user.id]
-    );
-    if (openSess[0]) body.refund_session_id = openSess[0].id;
-  }
-  const r = await inv.tx((c) => inv.createCustomerReturn(c, req.user.id, body));
+  const body = boundStore(req, req.body);
+  const r = await inv.tx(c => inv.createCustomerReturn(c, req.user.id, body, {
+    storeId: req.user.storeId, ownDrawer: req.user.role === 'cashier',
+  }));
   if (!r.duplicate) auditDoc(req, 'customer_returns', r.customerReturn, 'customer return (pending inspection)');
   created(res, r, 'Customer return');
 });
@@ -232,21 +190,37 @@ const inspectCustomerReturn = asyncHandler(async (req, res) => {
   audit({ userId: req.user.id, action: 'UPDATE', table: 'customer_returns', recordId: r.customerReturn.id, description: `inspected: ${r.customerReturn.disposition}`, ip: req.clientIp });
   sendSuccess(res, r.customerReturn, 200, 'Inspection recorded.');
 });
-const listCustomerReturns = asyncHandler(async (req, res) => sendSuccess(res, await q.listCustomerReturns(req.query)));
+const listCustomerReturns = asyncHandler(async (req, res) => sendSuccess(res, await q.listCustomerReturns(storeInventoryQuery(req))));
 
 const createSupplierReturn = asyncHandler(async (req, res) => {
-  const r = await inv.tx((c) => inv.createSupplierReturn(c, req.user.id, req.body || {}));
+  const r = await inv.tx((c) => inv.createSupplierReturn(c, req.user.id, boundStore(req, req.body)));
   if (!r.duplicate) auditDoc(req, 'supplier_returns', r.supplierReturn, r.supplierReturn.reason);
   created(res, r, 'Supplier return');
 });
-const listSupplierReturns = asyncHandler(async (req, res) => sendSuccess(res, await q.listSupplierReturns(req.query)));
+const listSupplierReturns = asyncHandler(async (req, res) => sendSuccess(res, await q.listSupplierReturns(storeInventoryQuery(req))));
 
 const createTransfer = asyncHandler(async (req, res) => {
-  const r = await inv.tx((c) => inv.createTransfer(c, req.user.id, req.body || {}));
+  const body = boundStore(req, req.body, 'from_store_id');
+  const from = inv.int(body.from_store_id, 'from_store_id');
+  const to = inv.int(body.to_store_id, 'to_store_id');
+  const r = await inv.tx(async client => {
+    if (req.user.storeId) {
+      if (!req.user.isSuperuser) {
+        const access = await client.query(
+          `SELECT m.store_id FROM user_store_memberships m JOIN stores s ON s.id=m.store_id
+            WHERE m.user_id=$1 AND m.role='admin' AND s.is_active AND m.store_id=ANY($2::int[])
+            FOR SHARE OF m`, [req.user.id, [from, to]]
+        );
+        if (access.rowCount !== 2) throw AppError.forbidden('A transfer requires admin access at both stores.', 'STORE_ACCESS_DENIED');
+      }
+      await client.query("SELECT set_config('app.transfer_destination',$1,true)", [String(to)]);
+    }
+    return inv.createTransfer(client, req.user.id, body);
+  });
   if (!r.duplicate) auditDoc(req, 'stock_transfers', r.transfer, 'stock transfer');
   created(res, r, 'Transfer');
 });
-const listTransfers = asyncHandler(async (req, res) => sendSuccess(res, await q.listTransfers(req.query)));
+const listTransfers = asyncHandler(async (req, res) => sendSuccess(res, await q.listTransfers(storeInventoryQuery(req))));
 
 // ── reconciliation ───────────────────────────────────────────────────────────
 const reconcile = asyncHandler(async (req, res) => sendSuccess(res, await q.reconcile()));

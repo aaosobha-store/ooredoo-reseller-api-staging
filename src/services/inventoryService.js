@@ -277,7 +277,8 @@ async function createPurchase(client, userId, body) {
   const { header, calc } = await parsePurchaseInput(client, body);
   const status = body.status === 'ordered' ? 'ordered' : 'draft';
   if (body.idempotency_key) {
-    const { rows } = await client.query('SELECT id FROM purchases WHERE idempotency_key = $1', [String(body.idempotency_key)]);
+    const { rows } = await client.query('SELECT id,store_id FROM purchases WHERE idempotency_key = $1', [String(body.idempotency_key)]);
+    if (rows[0] && rows[0].store_id !== header.storeId) throw AppError.conflict('Request key is already in use.', 'DUPLICATE_REQUEST');
     if (rows[0]) return { purchase: await getPurchase(client, rows[0].id), duplicate: true };
   }
   const { rows } = await client.query(
@@ -301,7 +302,7 @@ async function lockPurchase(client, id) {
 async function updateDraftPurchase(client, id, body) {
   const cur = await lockPurchase(client, id);
   if (cur.status !== 'draft') throw AppError.conflict(`A ${cur.status} purchase can no longer be edited.`, 'PURCHASE_NOT_EDITABLE');
-  const { header, calc } = await parsePurchaseInput(client, body);
+  const { header, calc } = await parsePurchaseInput(client, { ...body, store_id: body.store_id ?? cur.store_id });
   await client.query(
     `UPDATE purchases SET supplier_id=$2, supplier_invoice_number=$3, purchase_date=COALESCE($4::date, purchase_date), store_id=$5,
         subtotal=$6, discount_total=$7, tax_total=$8, additional_costs=$9, additional_cost_allocation=$10, grand_total=$11, notes=$12
@@ -363,6 +364,7 @@ async function getPurchase(client, id) {
 async function receivePurchase(client, userId, purchaseId, body) {
   const key = requireKey(body);
   const purchase = await lockPurchase(client, purchaseId); // serialises concurrent receipts of the same purchase
+  if (body.store_id != null && int(body.store_id, 'store_id') !== purchase.store_id) throw AppError.notFound('Purchase not found in this store.');
 
   const { rows: dup } = await client.query('SELECT id, purchase_id FROM goods_receipts WHERE idempotency_key = $1', [key]);
   if (dup[0]) {
@@ -545,17 +547,22 @@ async function reverseSaleStock(client, { saleId, userId, reason }) {
 // ═════════════════════════════════════════════════════════════════════════════
 // CUSTOMER RETURNS (explicit inspection; a return never becomes sellable by itself)
 // ═════════════════════════════════════════════════════════════════════════════
-async function createCustomerReturn(client, userId, body) {
+async function createCustomerReturn(client, userId, body, { storeId: activeStore, ownDrawer = false } = {}) {
   const key = requireKey(body);
   const reason = str(body.reason, 'reason', 500, { optional: false, min: 3 });
-  const { rows: dup } = await client.query('SELECT id FROM customer_returns WHERE idempotency_key = $1', [key]);
-  if (dup[0]) return { customerReturn: await getCustomerReturn(client, dup[0].id), duplicate: true };
+  const { rows: dup } = await client.query('SELECT id,store_id,created_by FROM customer_returns WHERE idempotency_key = $1', [key]);
+  if (dup[0]) {
+    if ((activeStore && dup[0].store_id !== activeStore) || (ownDrawer && dup[0].created_by !== userId)) {
+      throw AppError.conflict('Request key is already in use.', 'DUPLICATE_REQUEST');
+    }
+    return { customerReturn: await getCustomerReturn(client, dup[0].id), duplicate: true };
+  }
 
   let sale = null;
   let serial = null;
   if (body.accessory_sale_id) {
     const { rows } = await client.query(
-      `SELECT sa.*, cs.store_id FROM session_accessory_sales sa JOIN cashier_sessions cs ON cs.id = sa.session_id
+      `SELECT sa.*, cs.store_id, cs.cashier_id AS sale_cashier_id FROM session_accessory_sales sa JOIN cashier_sessions cs ON cs.id = sa.session_id
         WHERE sa.id = $1 FOR UPDATE OF sa`, [int(body.accessory_sale_id, 'accessory_sale_id')]);
     sale = rows[0];
     if (!sale) throw AppError.notFound('Sale not found.');
@@ -563,10 +570,14 @@ async function createCustomerReturn(client, userId, body) {
     serial = await lockSerial(client, { serialId: body.serial_id, serialCode: body.serial_code });
     if (serial.status !== 'sold' || !serial.sale_item_id) throw AppError.conflict(`This device is "${serial.status}", not sold; it cannot be returned by a customer.`, 'SERIAL_STATE_CONFLICT');
     const { rows } = await client.query(
-      `SELECT sa.*, cs.store_id FROM session_accessory_sales sa JOIN cashier_sessions cs ON cs.id = sa.session_id
+      `SELECT sa.*, cs.store_id, cs.cashier_id AS sale_cashier_id FROM session_accessory_sales sa JOIN cashier_sessions cs ON cs.id = sa.session_id
         WHERE sa.id = $1 FOR UPDATE OF sa`, [serial.sale_item_id]);
     sale = rows[0];
+    if (!sale) throw AppError.notFound('Sale not found.');
   }
+  if (ownDrawer && !sale) throw AppError.badRequest('Identify the original sale.', 'VALIDATION_ERROR');
+  if (ownDrawer && sale.sale_cashier_id !== userId) throw AppError.notFound('Sale not found.');
+  if (sale && activeStore && sale.store_id !== activeStore) throw AppError.notFound('Sale not found in this store.');
   if (sale) {
     if (sale.is_voided) throw AppError.conflict('This sale is voided; there is nothing to return.', 'SALE_VOIDED');
     if (sale.returned_at) throw AppError.conflict('A return was already registered for this sale.', 'ALREADY_RETURNED');
@@ -586,6 +597,7 @@ async function createCustomerReturn(client, userId, body) {
       serial = await lockSerial(client, { serialId: sid });
     }
     if (serial.product_id !== productId) throw AppError.badRequest('Device/product mismatch.', 'SERIAL_PRODUCT_MISMATCH');
+    if (serial.store_id !== storeId) throw AppError.notFound('Device not found in this store.');
     await setSerialStatus(client, serial, ['sold'], 'returned');
   } else {
     // Without a sale reference a return is only accepted for quantity-based products (and is flagged as unreferenced).
@@ -593,6 +605,25 @@ async function createCustomerReturn(client, userId, body) {
   }
 
   let refundSessionId = body.refund_session_id ? int(body.refund_session_id, 'refund_session_id') : null;
+  if (sale && ownDrawer && !refundSessionId) {
+    const { rows: [drawer] } = await client.query(
+      "SELECT id FROM cashier_sessions WHERE cashier_id=$1 AND store_id=$2 AND status='open'", [userId, storeId]
+    );
+    if (!drawer) throw AppError.conflict('Open your register before recording a refund.', 'REFUND_DRAWER_REQUIRED');
+    refundSessionId = drawer.id;
+  }
+  if (refundSessionId) {
+    const { rowCount } = await client.query(
+      "SELECT id FROM cashier_sessions WHERE id=$1 AND store_id=$2 AND status='open' AND ($3::int IS NULL OR cashier_id=$3) FOR UPDATE",
+      [refundSessionId, storeId, ownDrawer ? userId : null]
+    );
+    if (!sale || !rowCount) throw AppError.notFound('Open refund register not found in this store.');
+  } else if (sale && activeStore) {
+    const { rowCount } = await client.query(
+      "SELECT id FROM cashier_sessions WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE", [sale.session_id, storeId]
+    );
+    if (!rowCount) throw AppError.conflict('Choose an open refund register in this store.', 'REFUND_DRAWER_REQUIRED');
+  }
   let refundAmount = 0;
   let ptVal = 1;
   if (sale) {
@@ -641,7 +672,7 @@ async function createCustomerReturn(client, userId, body) {
       );
       if (sessRows[0]) {
         const salePrice = parseFloat(sale.price_snapshot) || 0;
-        const saleReal = parseFloat(sale.real_price_snapshot) || 0;
+        const saleReal = parseFloat(sale.unit_cost_snapshot ?? sale.real_price_snapshot) || 0;
         const saleComm = parseFloat(sale.commission_snapshot) || 0;
         const saleLoyaltyPts = parseFloat(sale.loyalty_redeemed_snapshot) || 0;
         const saleLoyaltyDisc = Math.round(saleLoyaltyPts * ptVal * 100) / 100;
@@ -770,8 +801,9 @@ async function createSupplierReturn(client, userId, body) {
   const headerStore = await resolveStoreId(client, body.store_id);
   const purchaseId = body.purchase_id ? int(body.purchase_id, 'purchase_id') : null;
   if (purchaseId) {
-    const { rows } = await client.query('SELECT supplier_id FROM purchases WHERE id = $1', [purchaseId]);
+    const { rows } = await client.query('SELECT supplier_id,store_id FROM purchases WHERE id = $1', [purchaseId]);
     if (!rows[0]) throw AppError.notFound('Purchase not found.');
+    if (rows[0].store_id !== headerStore) throw AppError.notFound('Purchase not found in this store.');
     if (rows[0].supplier_id !== supplierId) throw AppError.badRequest('This purchase belongs to another supplier.', 'SUPPLIER_MISMATCH');
   }
   const rawItems = asArray(body.items, 'items', { max: 200 });
@@ -785,6 +817,7 @@ async function createSupplierReturn(client, userId, body) {
   for (const p of prelim) {
     if (p.it.serial_id || p.it.serial_code) {
       p.serialRef = await peekSerial(client, { serialId: p.it.serial_id, serialCode: p.it.serial_code });
+      if (p.productId && p.productId !== p.serialRef.product_id) throw AppError.badRequest('Device/product mismatch.', 'SERIAL_PRODUCT_MISMATCH');
       p.productId = p.serialRef.product_id;
     }
     if (!p.productId) throw AppError.badRequest(`items[${p.i}]: product_id (or a device) is required.`, 'VALIDATION_ERROR');
@@ -811,7 +844,8 @@ async function createSupplierReturn(client, userId, body) {
     let pi = null;
     if (p.piId) {
       pi = (await client.query(
-        `SELECT pi.*, pu.supplier_id FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id WHERE pi.id = $1 FOR UPDATE OF pi`, [p.piId])).rows[0];
+        `SELECT pi.*, pu.supplier_id, pu.store_id FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id
+          WHERE pi.id = $1 AND pu.store_id = $2 FOR UPDATE OF pi`, [p.piId, headerStore])).rows[0];
       if (!pi) throw AppError.notFound(`items[${p.i}]: purchase line not found.`);
       if (pi.supplier_id !== supplierId) throw AppError.badRequest(`items[${p.i}]: purchase line belongs to another supplier.`, 'SUPPLIER_MISMATCH');
       if (pi.product_id !== p.productId) throw AppError.badRequest(`items[${p.i}]: purchase line is for a different product.`, 'VALIDATION_ERROR');
@@ -833,6 +867,7 @@ async function createSupplierReturn(client, userId, body) {
     let costT4;
     if (p.serial) {
       const s = p.serial;
+      if (s.store_id !== headerStore) throw AppError.notFound('Device not found in this store.');
       if (!['in_stock', 'damaged', 'repair'].includes(s.status)) {
         throw AppError.conflict(`items[${p.i}]: device is "${s.status}" and cannot be returned to a supplier.`, 'SERIAL_STATE_CONFLICT');
       }
@@ -910,6 +945,9 @@ async function createAdjustment(client, userId, body) {
     const w = { i, it };
     if (it.serial_id || it.serial_code) {
       w.serialRef = await peekSerial(client, { serialId: it.serial_id, serialCode: it.serial_code });
+      if (it.product_id && int(it.product_id, 'product_id') !== w.serialRef.product_id) {
+        throw AppError.badRequest('Device/product mismatch.', 'SERIAL_PRODUCT_MISMATCH');
+      }
       w.productId = w.serialRef.product_id;
     } else w.productId = int(it.product_id, `items[${i}].product_id`);
     work.push(w);
@@ -1018,12 +1056,16 @@ async function setProductTotalStock(client, userId, { productId, newTotal, reaso
 // ═════════════════════════════════════════════════════════════════════════════
 async function createTransfer(client, userId, body) {
   const key = requireKey(body);
-  const { rows: dup } = await client.query('SELECT id FROM stock_transfers WHERE idempotency_key = $1', [key]);
-  if (dup[0]) return { transfer: await getTransfer(client, dup[0].id), duplicate: true };
-
   const fromId = await resolveStoreId(client, body.from_store_id, 'from_store_id');
   const toId = await resolveStoreId(client, body.to_store_id, 'to_store_id');
   if (fromId === toId) throw AppError.badRequest('Source and destination stores must differ.', 'VALIDATION_ERROR');
+  const { rows: dup } = await client.query('SELECT id,from_store_id,to_store_id FROM stock_transfers WHERE idempotency_key = $1', [key]);
+  if (dup[0]) {
+    if (dup[0].from_store_id !== fromId || dup[0].to_store_id !== toId) {
+      throw AppError.conflict('Request key is already in use.', 'DUPLICATE_REQUEST');
+    }
+    return { transfer: await getTransfer(client, dup[0].id), duplicate: true };
+  }
   const rawItems = asArray(body.items, 'items', { max: 200 });
 
   const work = [];

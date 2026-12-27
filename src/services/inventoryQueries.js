@@ -250,6 +250,7 @@ async function listPurchases(query) {
   const { limit, offset } = page(query);
   const conds = []; const params = [];
   const add = (sql, v) => { params.push(v); conds.push(sql.replace('?', `$${params.length}`)); };
+  if (query.store_id) add('pu.store_id = ?', int(query.store_id, 'store_id'));
   if (query.supplier_id) add('pu.supplier_id = ?', int(query.supplier_id, 'supplier_id'));
   if (query.status) add('pu.status = ?', String(query.status));
   if (query.q) add(`(pu.purchase_number ILIKE ? OR pu.supplier_invoice_number ILIKE ?)`, `%${String(query.q).trim()}%`);
@@ -269,14 +270,11 @@ async function listPurchases(query) {
 
 async function listCustomerReturns(query) {
   const { limit, offset } = page(query);
-  const params = [];
-  let where = '';
-  if (query.status) { params.push(String(query.status)); where = `WHERE cr.status = $1`; }
-  params.push(limit, offset);
   const { rows } = await db.query(
     `SELECT cr.*, p.name AS product_name, p.sku, ps.imei_1, ps.serial_number, ps.status AS serial_status
        FROM customer_returns cr JOIN products p ON p.id = cr.product_id LEFT JOIN product_serials ps ON ps.id = cr.serial_id
-       ${where} ORDER BY cr.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`, params);
+      WHERE ($1::int IS NULL OR cr.store_id=$1) AND ($2::text IS NULL OR cr.status=$2)
+      ORDER BY cr.id DESC LIMIT $3 OFFSET $4`, [optInt(query.store_id, 'store_id'), query.status || null, limit, offset]);
   return rows;
 }
 async function listAdjustments(query) {
@@ -292,14 +290,17 @@ async function listSupplierReturns(query) {
   const { limit, offset } = page(query);
   const { rows } = await db.query(
     `SELECT sr.*, s.name AS supplier_name FROM supplier_returns sr JOIN suppliers s ON s.id = sr.supplier_id
-      ORDER BY sr.id DESC LIMIT $1 OFFSET $2`, [limit, offset]);
+      WHERE ($1::int IS NULL OR sr.store_id=$1) ORDER BY sr.id DESC LIMIT $2 OFFSET $3`,
+    [optInt(query.store_id, 'store_id'), limit, offset]);
   return rows;
 }
 async function listTransfers(query) {
   const { limit, offset } = page(query);
   const { rows } = await db.query(
     `SELECT t.*, f.name AS from_store_name, d.name AS to_store_name FROM stock_transfers t
-       JOIN stores f ON f.id = t.from_store_id JOIN stores d ON d.id = t.to_store_id ORDER BY t.id DESC LIMIT $1 OFFSET $2`, [limit, offset]);
+       JOIN stores f ON f.id = t.from_store_id JOIN stores d ON d.id = t.to_store_id
+       WHERE ($1::int IS NULL OR $1 IN (t.from_store_id,t.to_store_id))
+       ORDER BY t.id DESC LIMIT $2 OFFSET $3`, [optInt(query.store_id, 'store_id'), limit, offset]);
   return rows;
 }
 

@@ -39,6 +39,7 @@ app.use(express.json());
 for (const [route, file] of Object.entries({
   products: 'products', customers: 'customers', sales: 'sales', users: 'users', auth: 'auth', inventory: 'inventory',
   advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation', stores: 'store', sessions: 'sessions',
+  purchases: 'purchases',
 })) app.use('/api/' + route, require('../src/routes/' + file + 'Routes'));
 app.use(errorHandler);
 
@@ -120,14 +121,69 @@ test('concurrent accessory checkout has one stock movement and one sale', async 
   assert.ok(history.body.data.every(row=>!Object.hasOwn(row,'new_points_balance') && !Object.hasOwn(row,'customer_phone')));
 });
 
-test('cashiers can only post to their own shift and unscoped returns remain disabled', async () => {
+test('cashiers can post sales and record returns only against their own store and drawer', async () => {
   const sale = await one('SELECT id FROM session_accessory_sales WHERE session_id=$1',[shift.id]);
   await call(other,'post','/sales/batch').set('Idempotency-Key',randomUUID()).send({session_id:shift.id,items:[{type:'storm',amount:70}]}).expect(404);
   const payload = { accessory_sale_id:sale.id, reason:'Fixture return', idempotency_key:randomUUID() };
-  await call(other,'post','/inventory/customer-returns').send(payload).expect(403);
-  await call(cashier,'post','/inventory/customer-returns').send(payload).expect(403);
+  const refundPeer = await actor('refund-peer','cashier',other.store_id);
+  const foreignShift = await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[refundPeer.id,refundPeer.store_id]);
+  await call(other,'post','/inventory/customer-returns').send(payload).expect(404);
+  await call(cashier,'post','/inventory/customer-returns').send({...payload,refund_session_id:foreignShift.id}).expect(404);
+  const returned = await call(cashier,'post','/inventory/customer-returns').send(payload).expect(201);
+  const repeated = await call(cashier,'post','/inventory/customer-returns').send(payload).expect(200);
+  assert.equal(returned.body.data.id,repeated.body.data.id);
   await call(cashier,'get','/inventory/customer-returns').expect(403);
   await call(admin,'get','/inventory/customer-returns').expect(200);
+});
+
+test('stock documents and ledger writes stay within authorized stores', async () => {
+  const destination = storeAdmin.store_id;
+  const source = cashier.store_id;
+  const branch = await actor('documents','admin',source);
+  const supplier = await one('INSERT INTO suppliers(name) VALUES($1) RETURNING id',['Stock documents '+tag]);
+  const documentProduct = await one(`INSERT INTO products(name,price,real_price,category_id)
+    SELECT $1,150,65,id FROM product_categories WHERE name='Inventory test category' RETURNING id`,['Document stock '+tag]);
+  const purchaseInput = {supplier_id:supplier.id, idempotency_key:randomUUID(),
+    items:[{product_id:documentProduct.id,quantity:4,unit_purchase_price:65}]};
+  await call(branch,'post','/purchases').send({...purchaseInput,store_id:destination}).expect(403);
+  const created = (await call(branch,'post','/purchases').send(purchaseInput).expect(201)).body.data;
+  assert.equal(created.store_id,source);
+  const path = '/purchases/'+created.id;
+  const otherOrders = (await call(storeAdmin,'get','/purchases').expect(200)).body.data.items;
+  assert.ok(!otherOrders.some(order=>order.id===created.id));
+  await call(storeAdmin,'get',path).expect(404);
+  await call(storeAdmin,'patch',path).send(purchaseInput).expect(404);
+  await call(storeAdmin,'post',path+'/confirm').expect(404);
+  await call(storeAdmin,'post',path+'/cancel').send({reason:'Foreign order'}).expect(404);
+  await call(branch,'post',path+'/confirm').expect(200);
+  const receipt = {idempotency_key:randomUUID(),items:[{purchase_item_id:created.items[0].id,quantity:3}]};
+  await call(storeAdmin,'post',path+'/receive').send(receipt).expect(404);
+  await call(branch,'post',path+'/receive').send(receipt).expect(201);
+  await call(branch,'post',path+'/receive').send(receipt).expect(200);
+
+  const supplierReturn = {supplier_id:supplier.id,purchase_id:created.id,idempotency_key:randomUUID(),
+    reason:'Return one to supplier',items:[{product_id:documentProduct.id,purchase_item_id:created.items[0].id,quantity:1}]};
+  await call(storeAdmin,'post','/inventory/supplier-returns').send(supplierReturn).expect(404);
+  const back = (await call(branch,'post','/inventory/supplier-returns').send(supplierReturn).expect(201)).body.data;
+  assert.equal(back.store_id,source);
+  assert.ok(!(await call(storeAdmin,'get','/inventory/supplier-returns').expect(200)).body.data.some(row=>row.id===back.id));
+
+  const ret = await one('SELECT id FROM customer_returns WHERE store_id=$1 AND created_by=$2',[source,cashier.id]);
+  await call(storeAdmin,'post','/inventory/customer-returns/'+ret.id+'/inspect').send({disposition:'restock'}).expect(404);
+  await call(branch,'post','/inventory/customer-returns/'+ret.id+'/inspect').send({disposition:'restock'}).expect(200);
+
+  const move = {from_store_id:source,to_store_id:destination,idempotency_key:randomUUID(),items:[{product_id:documentProduct.id,quantity:1}]};
+  await call(branch,'post','/inventory/transfers').send(move).expect(403);
+  await fixtures.query("INSERT INTO user_store_memberships VALUES ($1,$2,'admin')",[branch.id,destination]);
+  const balance = async store => (await one('SELECT quantity FROM stock_balances WHERE store_id=$1 AND product_id=$2',[store,documentProduct.id]))?.quantity ?? 0;
+  const before = [await balance(source),await balance(destination)];
+  const sent = (await call(branch,'post','/inventory/transfers').send(move).expect(201)).body.data;
+  await call(branch,'post','/inventory/transfers').send(move).expect(200);
+  assert.deepEqual([await balance(source),await balance(destination)],[before[0]-1,before[1]+1]);
+  assert.ok((await call(storeAdmin,'get','/inventory/transfers').expect(200)).body.data.some(row=>row.id===sent.id));
+  const unrelated = (await one('INSERT INTO stores(name) VALUES($1) RETURNING id',['Unrelated '+tag])).id;
+  const outsider = await actor('unrelated','admin',unrelated);
+  assert.ok(!(await call(outsider,'get','/inventory/transfers').expect(200)).body.data.some(row=>row.id===sent.id));
 });
 
 for (const path of ['/customer-validation','/advances/salary','/users']) {
