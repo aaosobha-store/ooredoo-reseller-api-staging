@@ -3,6 +3,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const request = require('supertest');
 const express = require('express');
 const bcrypt = require('bcryptjs');
@@ -157,7 +158,13 @@ test('admin MFA enrollment and authorized reset are audited', async () => {
   const route='/users/'+admin.id+'/reset-mfa';
   await call(cashier,'post',route).expect(403);
   await call(admin,'post',route).expect(200);
-  const events=await fixtures.query("SELECT description FROM audit_logs WHERE record_id=$1 AND table_name='users' AND action='UPDATE'",[admin.id]);
+  const readEvents = () => fixtures.query("SELECT description FROM audit_logs WHERE record_id=$1 AND table_name='users' AND action='UPDATE'",[admin.id]);
+  let events = await readEvents();
+  const deadline = Date.now() + 2000;
+  while (!events.rows.some(r=>r.description.startsWith('Authenticator reset')) && Date.now() < deadline) {
+    await delay(25);
+    events = await readEvents();
+  }
   assert.ok(events.rows.some(r=>r.description==='Authenticator enrolled'));
   assert.ok(events.rows.some(r=>r.description.startsWith('Authenticator reset')));
   assert.ok(!JSON.stringify(events.rows).includes(challenge.totpSetup.secret));
