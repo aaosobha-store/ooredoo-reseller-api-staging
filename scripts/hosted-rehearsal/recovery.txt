@@ -1,0 +1,66 @@
+'use strict';
+require('./tests/test-database').configure();
+if (process.env.GITHUB_ACTIONS !== 'true' || !/^[a-f0-9]{64}$/.test(process.env.REHEARSAL_POSTGRES_CONTAINER || '')) {
+  throw new Error('Run only against the disposable GitHub Actions service container.');
+}
+const cp=require('node:child_process');
+const { randomBytes,createCipheriv,createDecipheriv }=require('node:crypto');
+const { Client }=require('pg');
+const assert=require('node:assert/strict');
+const {reconcile}=require('./src/services/inventoryQueries');
+const opts={host:'127.0.0.1',port:5432,user:'postgres',password:process.env.PGPASSWORD};
+const command=(name,args,extra)=>cp.execFileSync('docker', ['exec','-i','-e','PGHOST=127.0.0.1','-e','PGUSER=postgres','-e','PGPASSWORD',process.env.REHEARSAL_POSTGRES_CONTAINER,name,...args],{windowsHide:true,maxBuffer:32*1024*1024,...extra});
+const totals=async c=> (await c.query(`SELECT
+ (SELECT coalesce(sum(price_snapshot),0) FROM session_accessory_sales WHERE NOT is_voided AND returned_at IS NULL) AS active_accessories,
+ (SELECT coalesce(sum(amount),0) FROM session_storm_entries WHERE NOT is_voided) AS storm,
+ (SELECT coalesce(sum(opening_cash),0) FROM cashier_sessions) AS drawer_open,
+ (SELECT coalesce(sum(closing_cash),0) FROM cashier_sessions) AS drawer_closed,
+ (SELECT coalesce(sum(total_amount),0) FROM register_ledger WHERE NOT is_voided) AS register_total,
+ (SELECT coalesce(sum(quantity),0) FROM sim_balances) AS sims,
+ (SELECT coalesce(sum(quantity),0) FROM stock_balances) AS stock,
+ (SELECT count(*) FROM pos_operations WHERE kind='ussd' AND finished_at IS NULL) AS pending,
+ (SELECT count(*) FROM pos_operations WHERE kind='batch' AND finished_at IS NOT NULL) AS receipts,
+ (SELECT COUNT(*) FROM product_imports) AS import_receipts,
+ (SELECT max(id) FROM stock_movements) AS last_movement,
+ (SELECT max(finished_at) FROM pos_operations) AS last_confirmation`)).rows[0];
+(async()=>{
+ const src=new Client({...opts,database:'ooredoo_test'});
+ const restore='ooredoo_test_restore_'+Date.now();
+ await src.connect();
+ const { rows: [owner] } = await src.query("SELECT id FROM users WHERE role='cashier' ORDER BY id LIMIT 1");
+ const keyId=require('node:crypto').randomUUID();
+ await src.query("INSERT INTO pos_operations(cashier_id,operation_id,kind,fingerprint) VALUES($1,$2,'ussd',$3)",[owner.id,keyId,'synthetic-pending-only']);
+ const when=new Date();
+ const before=await totals(src);
+ await src.end();
+ const dump=command('pg_dump',['-Fc','--no-owner','--no-privileges','-d','ooredoo_test']);
+ const key=randomBytes(32), iv=randomBytes(12);
+ const cipher=createCipheriv('aes-256-gcm',key,iv);
+ const encrypted=Buffer.concat([cipher.update(dump),cipher.final()]);
+ dump.fill(0);
+ const start=Date.now();
+ command('createdb',[restore]);
+ const decipher=createDecipheriv('aes-256-gcm',key,iv);
+ decipher.setAuthTag(cipher.getAuthTag());
+ const plain=Buffer.concat([decipher.update(encrypted),decipher.final()]);
+ key.fill(0);
+ command('pg_restore',['-e','--no-owner','--no-privileges','-d',restore],{input:plain});
+ plain.fill(0);
+ const restored=new Client({...opts,database:restore});
+ await restored.connect();
+ const after=await totals(restored);
+ assert.deepEqual(before,after);
+ const { rows: [pending] } = await restored.query("SELECT cashier_id,kind,finished_at,response FROM pos_operations WHERE operation_id=$1",[keyId]);
+ assert.deepEqual(pending,{cashier_id:owner.id,kind:'ussd',finished_at:null,response:null});
+ command('psql',['-X','-v','ON_ERROR_STOP=1','-d',restore,'-f','-'],{input:require('node:fs').readFileSync('scripts/runtime-grants.sql')});
+ const runtime = new Client({...opts,database:restore,user:'pos_runtime',password:process.env.TEST_RUNTIME_PASSWORD});
+ await runtime.connect();
+ try {
+   const { rows: [permissions] } = await runtime.query("SELECT current_user AS role, has_table_privilege(current_user,'pgmigrations','UPDATE') AS migrate, has_table_privilege(current_user,'stock_movements','DELETE') AS delete_ledger");
+   assert.deepEqual(permissions,{role:'pos_runtime',migrate:false,delete_ledger:false});
+ } finally { await runtime.end(); }
+ const result=await reconcile(restored);
+ assert.equal(result.ok,true);
+ await restored.end();
+ console.log(JSON.stringify({snapshot:when,restoreAndVerifyMs:Date.now()-start,restored:after,stockCheck:result.ok,pendingReferencePreserved:true,runtimeGrantsReapplied:true}));
+})().catch(err=>{console.error(err.message); process.exitCode=1});

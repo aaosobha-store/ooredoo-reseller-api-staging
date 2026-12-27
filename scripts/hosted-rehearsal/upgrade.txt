@@ -1,0 +1,96 @@
+'use strict';
+require('./tests/test-database').configure();
+if (process.env.GITHUB_ACTIONS !== 'true' || !/^[a-f0-9]{64}$/.test(process.env.REHEARSAL_POSTGRES_CONTAINER || '')) {
+  throw new Error('Run only against the disposable GitHub Actions service container.');
+}
+const { Client } = require('pg');
+const { execFileSync } = require('node:child_process');
+const { randomBytes, createCipheriv, createDecipheriv } = require('node:crypto');
+const assert = require('node:assert/strict');
+const { reconcile } = require('./src/services/inventoryQueries');
+const { resolve } = require('node:path');
+
+const command = (name, args, extra = {}) => execFileSync('docker', ['exec','-i','-e','PGHOST=127.0.0.1','-e','PGUSER=postgres','-e','PGPASSWORD',process.env.REHEARSAL_POSTGRES_CONTAINER,name,...args], {
+  windowsHide: true, maxBuffer: 32 * 1024 * 1024, ...extra,
+});
+const cfg = { host: '127.0.0.1', port: 5432, user: 'postgres', password: process.env.PGPASSWORD };
+async function using(database, cb) {
+  const client = new Client({ ...cfg, database });
+  await client.connect();
+  try { return await cb(client); } finally { await client.end(); }
+}
+function migrate(database, options, expected) {
+  try {
+    execFileSync(process.execPath, [
+      '-r', 'dotenv/config', resolve('node_modules/node-pg-migrate/bin/node-pg-migrate.js'),
+      '-d', 'DATABASE_URL', 'up', ...options,
+    ], {
+      env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL.replace(/ooredoo_test$/, database),
+        PGOPTIONS: expected?.store ? '-c ooredoo.legacy_store_id=' + expected.store : '' },
+      windowsHide: true, stdio: 'pipe',
+    });
+  } catch (err) {
+    if (expected?.failure && String(err.stderr).includes(expected.failure)) return;
+    throw new Error('Unexpected migration error: ' + String(err.stderr).split('\n').find(l=>l.includes('Error')));
+  }
+  assert(!expected?.failure, 'Ambiguous upgrade unexpectedly succeeded');
+}
+function backup(database) {
+  const dump = command('pg_dump', ['-Fc', '--no-owner', '--no-privileges', '-d', database]);
+  const key = randomBytes(32), iv = randomBytes(12);
+  const encrypt = createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([encrypt.update(dump), encrypt.final()]);
+  dump.fill(0);
+  return { key, iv, ciphertext, tag: encrypt.getAuthTag(), snapshot: new Date().toISOString() };
+}
+function restore(snapshot, database) {
+  command('createdb', [database]);
+  const decipher = createDecipheriv('aes-256-gcm', snapshot.key, snapshot.iv);
+  decipher.setAuthTag(snapshot.tag);
+  const dump = Buffer.concat([decipher.update(snapshot.ciphertext), decipher.final()]);
+  try { command('pg_restore', ['-e','--no-owner','--no-privileges','-d',database], { input: dump }); }
+  finally { dump.fill(0); }
+}
+const legacyTotals = async c => (await c.query(`SELECT
+ (SELECT count(*)::int FROM pgmigrations) AS migrations,
+ (SELECT stock_quantity FROM products WHERE name='Legacy rehearsal cable') AS units,
+ (SELECT to_regclass('public.stock_movements') IS NULL) AS legacy_schema`)).rows[0];
+(async () => {
+ const legacy = 'ooredoo_stage_legacy', upgrade = 'ooredoo_stage_upgrade', rollback = 'ooredoo_stage_rollback';
+ command('createdb', [legacy]);
+ migrate(legacy, ['6']);
+ const store = await using(legacy, async c => {
+   const { rows: [s] } = await c.query("INSERT INTO stores(name) VALUES('Rehearsal store') RETURNING id");
+   const { rows: [category] } = await c.query("INSERT INTO product_categories(name) VALUES('Rehearsal accessories') RETURNING id");
+   await c.query("ALTER TABLE products ADD COLUMN IF NOT EXISTS stock_quantity integer DEFAULT 0");
+   await c.query("INSERT INTO products(name,category_id,price,real_price,stock_quantity) VALUES('Legacy rehearsal cable',$1,200,100,11)", [category.id]);
+   return s.id;
+ });
+ const before = await using(legacy, legacyTotals);
+ assert.deepEqual(before, { migrations: 6, units: 11, legacy_schema: true });
+ const snapshot = backup(legacy);
+ const start = Date.now();
+ try {
+   restore(snapshot, upgrade);
+   assert.deepEqual(await using(upgrade, legacyTotals), before);
+   migrate(upgrade, [], { failure: 'Cannot allocate legacy stock' });
+   assert.deepEqual(await using(upgrade, legacyTotals), before);
+   migrate(upgrade, [], { store });
+   migrate(upgrade, []);
+   const after = await using(upgrade, async c => {
+     const totals = await legacyTotals(c);
+     const { rows: [ledger] } = await c.query(`SELECT count(*)::int AS opening,
+       sum(quantity_in - quantity_out)::int AS movement_units, min(store_id) AS store
+       FROM stock_movements WHERE movement_type='opening_balance'`);
+     const { rows: [balance] } = await c.query('SELECT sum(quantity)::int AS units FROM stock_balances WHERE store_id=$1',[store]);
+     assert.equal((await reconcile(c)).ok, true);
+     return { ...totals, ...ledger, balance: balance.units };
+   });
+   assert.deepEqual(after, { migrations: 10, units: 11, legacy_schema: false, opening: 1, movement_units: 11, store, balance: 11 });
+   const beginRollback = Date.now();
+   restore(snapshot, rollback);
+   assert.deepEqual(await using(rollback, legacyTotals), before);
+   console.log(JSON.stringify({ preMigrationSnapshot: snapshot.snapshot, before, after, ambiguousUpgradeRolledBack: true,
+      repeatUpgrade: 'no duplicate opening movement', rollbackRestoredMs: Date.now()-beginRollback, drillMs: Date.now()-start }));
+ } finally { snapshot.key.fill(0); }
+})().catch(err => { console.error(err.message); process.exitCode=1; });

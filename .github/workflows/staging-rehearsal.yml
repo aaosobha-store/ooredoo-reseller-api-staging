@@ -1,0 +1,54 @@
+name: PostgreSQL 15 staging rehearsal
+on:
+  push:
+    branches: [render-staging-plan]
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ooredoo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      CYPRESS_INSTALL_BINARY: '0'
+      BCRYPT_ROUNDS: '4'
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ooredoo_test
+      PGPASSWORD: postgres
+      REHEARSAL_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Rehearse encrypted legacy restore, upgrade and rollback
+        run: node - < scripts/hosted-rehearsal/upgrade.txt
+      - name: Prepare modern test data and apply runtime grants
+        run: |
+          npm run test:db:prepare
+          npm run test:inventory
+          npm run test:integration
+          psql -X -h 127.0.0.1 -U postgres -d ooredoo_test -v ON_ERROR_STOP=1 -f scripts/runtime-grants.sql
+          TEST_RUNTIME_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$TEST_RUNTIME_PASSWORD"
+          printf "ALTER ROLE pos_runtime LOGIN PASSWORD '%s';\n" "$TEST_RUNTIME_PASSWORD" | psql -X -h 127.0.0.1 -U postgres -d ooredoo_test -v ON_ERROR_STOP=1
+          echo "TEST_RUNTIME_PASSWORD=$TEST_RUNTIME_PASSWORD" >> "$GITHUB_ENV"
+      - run: npm run test:release
+      - name: Restore encrypted data including unresolved telecom and verify grants
+        run: node - < scripts/hosted-rehearsal/recovery.txt
+
