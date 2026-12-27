@@ -84,35 +84,43 @@ async function kickoff() {
   try {
     const lock = await one(pg,"SELECT pg_try_advisory_lock(hashtext('render-staging-staff-validation')) AS acquired");
     check(lock.acquired,'Another staff validation is active');
-    phase='verify and apply membership migration';
+    phase='verify and apply store catalog migration';
     const oldSchema = await one(pg, "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='offers'::regclass AND attname='commission_points' AND NOT attisdropped) AS commission, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='offers'::regclass AND attname='loyalty_points' AND NOT attisdropped) AS loyalty");
     console.log(JSON.stringify({check:'checkout-schema-before',...oldSchema}));
     const last = await one(pg, 'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    if (last.name === '1000000000010_offer_catalog') {
+    if (last.name === '1000000000011_store_memberships') {
       try {
         execFileSync(process.execPath, ['./node_modules/node-pg-migrate/bin/node-pg-migrate.js','-d','DATABASE_URL','up','1'], { env:{...process.env,DATABASE_URL:url.toString()}, stdio:'pipe', timeout:60000 });
       } catch (error) {
         const detail = String(error.stderr || '').match(/\b(?:code|SQLSTATE)\s*:\s*['"]?([0-9A-Z]{5})/i);
-        throw new Error('Staging membership migration failed' + (detail ? ' with SQLSTATE '+detail[1] : ''));
+        throw new Error('Staging catalog migration failed' + (detail ? ' with SQLSTATE '+detail[1] : ''));
       }
     }
     const version = await one(pg, 'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    check(version.name==='1000000000011_store_memberships','Unexpected staging migration version');
-    await pg.query('GRANT SELECT, INSERT, UPDATE, DELETE ON user_store_memberships TO pos_runtime');
-    console.log(JSON.stringify({check:'membership-migration',version:version.name}));
+    check(version.name==='1000000000012_store_catalog','Unexpected staging migration version');
+    await pg.query('GRANT SELECT, INSERT, UPDATE, DELETE ON store_products TO pos_runtime');
+    console.log(JSON.stringify({check:'store-catalog-migration',version:version.name}));
     await pause(120000);
-    const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price
+    const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price,p.real_price,p.commission_amount,b.avg_cost
       FROM stores s JOIN stock_balances b ON b.store_id=s.id JOIN products p ON p.id=b.product_id
       WHERE s.name='Render staging synthetic store' AND p.name='Synthetic cable'`);
     check(fixture?.quantity > 0, 'Synthetic staging stock is unavailable');
     const qty = () => one(pg,'SELECT quantity FROM stock_balances WHERE store_id=$1 AND product_id=$2',[fixture.store_id,fixture.product_id]);
     phase='create synthetic staff';
     const admin = await one(pg, "SELECT id FROM users WHERE username='stage-synthetic-admin' AND role='admin'");
-    const cashier = await seed(pg,'stage-membership-cashier','cashier',fixture.store_id);
+    const cashier = await seed(pg,'stage-catalog-cashier','cashier',fixture.store_id);
     actors.push(cashier.id);
     await pg.query("INSERT INTO user_store_memberships(user_id,store_id,role) VALUES($1,$2,'cashier') ON CONFLICT DO NOTHING",[cashier.id,fixture.store_id]);
-    const foreignStore = await one(pg, "SELECT id FROM stores WHERE is_active AND id<>$1 ORDER BY id LIMIT 1", [fixture.store_id]);
-    check(foreignStore,'The validation needs a second active store');
+    const foreignName = 'Render staging alternate catalog fixture';
+    await pg.query("INSERT INTO stores(name) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM stores WHERE name=$1)", [foreignName]);
+    const foreignStore = await one(pg, "SELECT id FROM stores WHERE is_active AND name=$1", [foreignName]);
+    const price = Number(fixture.price) + 25;
+    for (const [storeId, amount] of [[fixture.store_id, price], [foreignStore.id, price + 60]]) {
+      await pg.query(`INSERT INTO store_products(store_id,product_id,price,real_price,commission_amount)
+                    VALUES($1,$2,$3,$4,$5)
+                    ON CONFLICT(store_id,product_id) DO UPDATE SET price=EXCLUDED.price`,
+          [storeId,fixture.product_id,amount,fixture.real_price,fixture.commission_amount]);
+    }
     browser = await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
 
     phase='cashier sign-in and role separation';
@@ -155,7 +163,8 @@ async function kickoff() {
     const catalog = await Promise.all(paths.map(path=>api(page,path)));
     console.log(JSON.stringify({check:'checkout-catalog',statuses:catalog.map(item=>item.status),fixturePresent:catalog[2].body.data?.some(item=>item.id===fixture.product_id)}));
     check(catalog.every(item=>item.status===200),'Catalog requests failed: '+catalog.map(item=>item.status).join(','));
-    check(catalog[2].body.data?.some(item=>item.id===fixture.product_id),'Synthetic product absent from live catalog');
+    const product = catalog[2].body.data?.find(item=>item.id===fixture.product_id);
+    check(Number(product?.price)===price && Number(product?.stock_quantity)===fixture.quantity,'POS catalog did not expose the assigned store price and quantity');
     const before = await qty();
     phase='select accessory in POS';
     await sell.click();
@@ -169,6 +178,11 @@ async function kickoff() {
     const request=response.request();
     const key=request.headers()['idempotency-key'];
     check(!!key && !!receipt.ticket_id,'Checkout did not return an operation key and receipt');
+    const snapshot = await one(pg,`SELECT sa.price_snapshot::float8 AS price, sa.unit_cost_snapshot::float8 AS cost
+      FROM session_accessory_sales sa JOIN cashier_sessions cs ON cs.id=sa.session_id
+      WHERE cs.cashier_id=$1 AND sa.product_id=$2`,[cashier.id,fixture.product_id]);
+    check(snapshot?.price===price && snapshot?.cost===Number(fixture.avg_cost),'Checkout did not snapshot store price and average cost');
+    console.log(JSON.stringify({check:'store-price-and-cost',catalogPrice:price,otherStorePrice:price+60,recordedPrice:snapshot.price,recordedCost:snapshot.cost}));
     phase='display checkout receipt';
     await page.locator('#print-section').getByText('Synthetic cable',{exact:false}).first().waitFor();
     checks.push('POS confirmed accessory checkout and displayed receipt');
@@ -186,7 +200,7 @@ async function kickoff() {
 
     phase='close synthetic shift and verify admin audit';
     const saleSession=request.postDataJSON().session_id;
-    const closed=await api(page,'/sessions/'+saleSession+'/close',{method:'POST',body:{closing_cash:Number(fixture.price)}});
+    const closed=await api(page,'/sessions/'+saleSession+'/close',{method:'POST',body:{closing_cash:price}});
     check(closed.status===200,'Closing the synthetic register failed with HTTP '+closed.status);
     const audit=await one(pg,"SELECT COUNT(*)::int AS n FROM audit_logs WHERE user_id=$1 AND description='Authenticator enrolled'",[admin.id]);
     check(audit.n>0,'No authenticator enrollment audit record');

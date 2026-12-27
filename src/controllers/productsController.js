@@ -47,32 +47,88 @@ const deleteCategory = asyncHandler(async (req, res) => {
 });
 
 // Columns every role may see. Cost data (avg_cost, last_purchase_price) is admin-only.
-const PUBLIC_COLS = `p.id, p.sku, p.name, p.price, p.real_price, p.commission_amount, p.loyalty_points, p.low_stock_threshold,
-  p.is_active, p.category_id, p.barcode, p.brand_id, p.model, p.unit, p.tax_rate, p.track_serial,
+const PUBLIC_COLS = `p.id, p.sku, p.name, p.loyalty_points, p.low_stock_threshold,
+  p.category_id, p.barcode, p.brand_id, p.model, p.unit, p.tax_rate, p.track_serial,
   p.reorder_level, p.warranty_duration_months, p.parent_product_id, p.variant_attributes, p.description`;
-const ADMIN_COLS = `${PUBLIC_COLS}, p.avg_cost, p.last_purchase_price`;
+
+async function catalog(req, productId = null) {
+  const storeId = req.user.storeId;
+  const origin = storeId ? 'sp' : 'p';
+  const stock = storeId ? 'COALESCE(sb.quantity,0)' : 'p.stock_quantity';
+  const cost = storeId ? 'COALESCE(sb.avg_cost,0) AS avg_cost' : 'p.avg_cost, p.last_purchase_price';
+  return (await db.query(
+    `SELECT ${PUBLIC_COLS}, ${origin}.price, ${origin}.real_price, ${origin}.commission_amount,
+            (p.is_active AND ${origin}.is_active) AS is_active, ${stock} AS stock_quantity,
+            pc.name AS category_name, br.name AS brand_name
+            ${req.user.role === 'admin' ? ', ' + cost : ''}
+       FROM products p
+       ${storeId ? 'JOIN store_products sp ON sp.product_id=p.id AND sp.store_id=$1' : ''}
+       LEFT JOIN stock_balances sb ON sb.product_id=p.id AND sb.store_id=$1
+       LEFT JOIN product_categories pc ON pc.id=p.category_id LEFT JOIN brands br ON br.id=p.brand_id
+      WHERE ($2::int IS NULL OR p.id=$2)
+        AND ($3 OR (p.is_active AND ${origin}.is_active))
+      ORDER BY pc.sort_order,p.name`, [storeId, productId, req.user.role === 'admin']
+  )).rows;
+}
 
 const listProducts = asyncHandler(async (req, res) => {
-  const isCashier = req.user.role === 'cashier';
-  const stock = 'CASE WHEN $1::int IS NULL THEN p.stock_quantity ELSE COALESCE(sb.quantity, 0) END AS stock_quantity';
-  const where = isCashier ? `WHERE p.is_active = TRUE` : '';
-  const { rows } = await db.query(
-    `SELECT ${req.user.isSuperuser ? ADMIN_COLS : PUBLIC_COLS}, ${stock}, pc.name AS category_name, br.name AS brand_name
-       FROM products p LEFT JOIN product_categories pc ON pc.id = p.category_id LEFT JOIN brands br ON br.id = p.brand_id
-       LEFT JOIN stock_balances sb ON sb.product_id=p.id AND sb.store_id=$1
-       ${where} ORDER BY pc.sort_order, p.name`, [req.user.storeId]);
-  sendSuccess(res, rows);
+  sendSuccess(res, await catalog(req));
 });
 
 const getProduct = asyncHandler(async (req, res) => {
-  const { rows } = await db.query(
-    `SELECT p.*, CASE WHEN $2::int IS NULL THEN p.stock_quantity ELSE COALESCE(sb.quantity, 0) END AS stock_quantity
-     FROM products p LEFT JOIN stock_balances sb ON sb.product_id=p.id AND sb.store_id=$2
-     WHERE p.id=$1 AND ($3 OR p.is_active)`, [parseId(req.params.id), req.user.storeId, req.user.role === 'admin']
+  const [product] = await catalog(req, parseId(req.params.id));
+  if (!product) throw AppError.notFound('Product not found.');
+  sendSuccess(res, product);
+});
+
+const setStoreListing = asyncHandler(async (req, res) => {
+  const storeId = req.user.storeId;
+  if (!storeId) throw AppError.badRequest('Select a store first.', 'STORE_REQUIRED');
+  const id = parseId(req.params.id);
+  requireFields(req.body, ['price', 'real_price', 'commission_amount']);
+  const price = M.toCents(req.body.price, 'price');
+  const floor = M.toCents(req.body.real_price, 'real_price');
+  const commission = M.toCents(req.body.commission_amount, 'commission_amount');
+  if (req.body.store_id !== undefined && String(req.body.store_id) !== String(storeId)) {
+    throw AppError.forbidden('Switch to the requested store first.', 'STORE_ACCESS_DENIED');
+  }
+  if (price < floor || typeof req.body.is_active !== 'boolean') {
+    throw AppError.badRequest('Provide a price at or above the minimum price and choose a listing status.', 'VALIDATION_ERROR');
+  }
+  const quantity = req.body.stock_quantity === undefined
+    ? undefined : inventory.int(req.body.stock_quantity, 'stock_quantity', { min: 0, max: 10_000_000 });
+  await inventory.tx(async client => {
+    const { rowCount } = await client.query('SELECT id FROM products WHERE id=$1 FOR UPDATE', [id]);
+    if (!rowCount) throw AppError.notFound('Product not found.');
+    await client.query(
+      `INSERT INTO store_products(store_id,product_id,price,real_price,commission_amount,is_active)
+       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(store_id,product_id) DO UPDATE SET
+       price=EXCLUDED.price, real_price=EXCLUDED.real_price,
+       commission_amount=EXCLUDED.commission_amount,is_active=EXCLUDED.is_active`,
+      [storeId, id, M.centsToStr(price), M.centsToStr(floor), M.centsToStr(commission), req.body.is_active]
+    );
+    if (quantity !== undefined) {
+      await inventory.setProductTotalStock(client, req.user.id, {
+        productId: id, newTotal: quantity, activeStoreId: storeId,
+        reason: 'Stock count from store catalog', key: `store-product:${id}:${crypto.randomUUID()}`,
+      });
+    }
+  });
+  audit({ userId: req.user.id, action: 'UPDATE', table: 'store_products', recordId: id,
+    newValues: { store_id: storeId, price: M.centsToStr(price), real_price: M.centsToStr(floor),
+      commission_amount: M.centsToStr(commission), is_active: req.body.is_active },
+    ip: req.clientIp });
+  const [product] = await catalog(req, id);
+  sendSuccess(res, product);
+});
+
+const lookupMasterProduct = asyncHandler(async (req, res) => {
+  const sku = parseString(req.query.sku, 'sku', 64);
+  const { rows: [product] } = await db.query(
+    'SELECT id, sku, name, track_serial FROM products WHERE sku=$1 AND is_active', [sku]
   );
-  if (!rows[0]) throw AppError.notFound('Product not found.');
-  if (!req.user.isSuperuser) { delete rows[0].avg_cost; delete rows[0].last_purchase_price; }
-  sendSuccess(res, rows[0]);
+  if (!product) throw AppError.notFound('Active SKU not found.');
+  sendSuccess(res, product);
 });
 
 // ── catalog field parsing (new inventory columns) ────────────────────────────
@@ -281,4 +337,4 @@ const bulkUpload = asyncHandler(async (req, res) => {
   sendSuccess(res, result, 200, summary(result));
 });
 
-module.exports = { listCategories, createCategory, updateCategory, deleteCategory, listProducts, getProduct, createProduct, updateProduct, deleteProduct, bulkUpload };
+module.exports = { listCategories, createCategory, updateCategory, deleteCategory, listProducts, getProduct, createProduct, updateProduct, deleteProduct, bulkUpload, setStoreListing, lookupMasterProduct };

@@ -32,10 +32,18 @@ const updateBrand = asyncHandler(async (req, res) => {
 });
 
 // ── read models (admin) ──────────────────────────────────────────────────────
-const stock = asyncHandler(async (req, res) => sendSuccess(res, await q.stockOverview(req.query)));
-const valuation = asyncHandler(async (req, res) => sendSuccess(res, await q.valuation(req.query)));
-const alerts = asyncHandler(async (req, res) => sendSuccess(res, await q.alerts(req.query)));
-const movements = asyncHandler(async (req, res) => sendSuccess(res, await q.movements(req.query)));
+function storeInventoryQuery(req) {
+  const storeId = req.user.storeId;
+  if (storeId && req.query.store_id !== undefined && String(req.query.store_id) !== String(storeId)) {
+    throw AppError.forbidden('Switch to the requested store first.', 'STORE_ACCESS_DENIED');
+  }
+  return storeId ? { ...req.query, store_id: storeId } : req.query;
+}
+
+const stock = asyncHandler(async (req, res) => sendSuccess(res, await q.stockOverview(storeInventoryQuery(req))));
+const valuation = asyncHandler(async (req, res) => sendSuccess(res, await q.valuation(storeInventoryQuery(req))));
+const alerts = asyncHandler(async (req, res) => sendSuccess(res, await q.alerts(storeInventoryQuery(req))));
+const movements = asyncHandler(async (req, res) => sendSuccess(res, await q.movements(storeInventoryQuery(req))));
 const productHistory = asyncHandler(async (req, res) => sendSuccess(res, await q.productHistory(inv.int(req.params.id, 'id'))));
 const serials = asyncHandler(async (req, res) => sendSuccess(res, await q.listSerials(req.query)));
 const serialDetail = asyncHandler(async (req, res) => sendSuccess(res, await q.serialDetail(inv.int(req.params.id, 'id'))));
@@ -45,7 +53,8 @@ const serialLookup = asyncHandler(async (req, res) => sendSuccess(res, await q.s
 const cashierStore = async (userId) => (await db.query('SELECT store_id FROM users WHERE id = $1', [userId])).rows[0]?.store_id;
 const availableSerials = asyncHandler(async (req, res) => {
   const productId = inv.int(req.query.product_id, 'product_id');
-  const storeId = req.user.role === 'admin' && req.query.store_id ? inv.int(req.query.store_id, 'store_id') : await cashierStore(req.user.id);
+  const query = storeInventoryQuery(req);
+  const storeId = query.store_id ? inv.int(query.store_id, 'store_id') : null;
   if (!storeId) throw AppError.badRequest('No store is assigned to this account.', 'NO_STORE');
   sendSuccess(res, await q.availableSerials(productId, storeId));
 });
@@ -54,9 +63,11 @@ const resolveSerial = asyncHandler(async (req, res) => {
   const id = await inv.findSerialByCode(db, code);
   if (!id) throw AppError.notFound('No device with this IMEI / serial number.', 'SERIAL_NOT_FOUND');
   const { rows } = await db.query(
-    `SELECT id, product_id, status, store_id, imei_1, imei_2, serial_number FROM product_serials WHERE id = $1`, [id]);
-  const storeId = req.user.role === 'admin' ? null : await cashierStore(req.user.id);
-  if (storeId && rows[0].store_id !== storeId) throw AppError.notFound('No device with this IMEI / serial number in your store.', 'SERIAL_NOT_FOUND');
+    `SELECT ps.id, ps.product_id, ps.status, ps.store_id, ps.imei_1, ps.imei_2, ps.serial_number
+       FROM product_serials ps JOIN products p ON p.id=ps.product_id AND p.is_active
+       JOIN store_products sp ON sp.product_id=ps.product_id AND sp.store_id=ps.store_id AND sp.is_active
+      WHERE ps.id=$1 AND ps.status='in_stock' AND ($2::int IS NULL OR ps.store_id=$2)`, [id, req.user.storeId]);
+  if (!rows[0]) throw AppError.notFound('No sellable device with this IMEI / serial number in your store.', 'SERIAL_NOT_FOUND');
   sendSuccess(res, rows[0]);
 });
 

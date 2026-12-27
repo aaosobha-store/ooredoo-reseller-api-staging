@@ -134,6 +134,13 @@ async function balanceAt(client, productId, storeId, { lock = false } = {}) {
   return rows[0] ? rows[0].quantity : 0;
 }
 
+async function storeUnitCost(client, product, storeId) {
+  const { rows: [balance] } = await client.query(
+    'SELECT avg_cost FROM stock_balances WHERE product_id=$1 AND store_id=$2', [product.id, storeId]
+  );
+  return M.strToT4(balance?.avg_cost ?? product.real_price ?? 0);
+}
+
 async function assertAvailable(client, product, storeId, qty) {
   const have = await balanceAt(client, product.id, storeId, { lock: true });
   if (have < qty) {
@@ -494,7 +501,7 @@ async function prepareSaleStock(client, { productId, storeId, serialId, serialCo
     return { product, unitCostT4: M.strToT4(serial.unit_cost), serial };
   }
   await assertAvailable(client, product, storeId, 1);
-  return { product, unitCostT4: M.strToT4(product.avg_cost), serial: null };
+  return { product, unitCostT4: await storeUnitCost(client, product, storeId), serial: null };
 }
 
 /** Step 2 (after the sale row exists): flip device status + post the ledger movement. */
@@ -689,7 +696,7 @@ async function inspectCustomerReturn(client, userId, id, body) {
   } else if (disposition === 'repair') {
     throw AppError.badRequest('Quantity-based goods can only be restocked or written off as damaged.', 'VALIDATION_ERROR');
   } else if (disposition === 'restock') {
-    let costT4 = M.strToT4(product.avg_cost);
+    let costT4 = await storeUnitCost(client, product, ret.store_id);
     if (ret.accessory_sale_id) {
       const { rows: s } = await client.query('SELECT unit_cost_snapshot FROM session_accessory_sales WHERE id = $1', [ret.accessory_sale_id]);
       if (s[0] && s[0].unit_cost_snapshot !== null) costT4 = M.strToT4(s[0].unit_cost_snapshot);
@@ -841,7 +848,7 @@ async function createSupplierReturn(client, userId, body) {
       }
     } else {
       await assertAvailable(client, product, storeId, qty);
-      costT4 = M.strToT4(product.avg_cost);                      // leaves at the current weighted average
+      costT4 = await storeUnitCost(client, product, storeId);
       await postMovement(client, {
         productId: product.id, storeId, type: 'supplier_return', qty, unitCostT4: costT4,
         refType: 'supplier_return', refId: ret.id, userId, reason: `Supplier return ${ret.return_number}`,
@@ -940,7 +947,7 @@ async function createAdjustment(client, userId, body) {
       if (after < 0) throw AppError.unprocessable(`items[${w.i}]: "${product.name}" would go below zero (available ${before}).`, 'INSUFFICIENT_STOCK');
       if (type === 'found' && delta < 0) throw AppError.badRequest(`items[${w.i}]: "found" adjustments must increase stock.`, 'VALIDATION_ERROR');
       if ((type === 'loss' || type === 'damage') && delta > 0) throw AppError.badRequest(`items[${w.i}]: "${type}" adjustments must decrease stock.`, 'VALIDATION_ERROR');
-      let cost = M.strToT4(product.avg_cost);
+      let cost = await storeUnitCost(client, product, storeId);
       if (delta > 0 && w.it.unit_cost !== undefined && w.it.unit_cost !== '') cost = M.centsToT4(M.toCents(w.it.unit_cost, `items[${w.i}].unit_cost`));
       planned.push({ ...w, product, before, after, delta, cost, mv: delta > 0 ? 'adjustment_in' : (type === 'damage' ? 'damage' : 'adjustment_out') });
     }
@@ -985,17 +992,17 @@ async function getAdjustment(client, id) {
 }
 
 /**
- * Used by the product form / Excel import: "set the TOTAL stock of this product to N".
+ * Legacy product imports set the total. Store catalog edits count one store directly.
  * Never writes products.stock_quantity directly — it goes through a documented adjustment.
  */
-async function setProductTotalStock(client, userId, { productId, newTotal, reason, key }) {
+async function setProductTotalStock(client, userId, { productId, newTotal, reason, key, activeStoreId }) {
   const products = await lockProducts(client, [productId]);
   const product = products.get(productId);
-  const cached = Number(product.stock_quantity) || 0;
+  const storeId = activeStoreId ?? await getDefaultStoreId(client);
+  const here = await balanceAt(client, productId, storeId);
+  const cached = activeStoreId ? here : Number(product.stock_quantity) || 0;
   if (newTotal === cached) return null;                       // the product form always sends the quantity: unchanged = no-op
   if (product.track_serial) throw AppError.badRequest('Serial-tracked stock is changed by receiving purchases or per-device adjustments, not by a quantity.', 'VALIDATION_ERROR');
-  const storeId = await getDefaultStoreId(client);
-  const here = await balanceAt(client, productId, storeId);
   const desired = here + (newTotal - cached);
   if (desired < 0) {
     throw AppError.unprocessable(`Cannot lower stock by ${cached - newTotal}: the default store only holds ${here}. Use an inventory adjustment in the store that holds the goods.`, 'INSUFFICIENT_STOCK');
@@ -1007,7 +1014,7 @@ async function setProductTotalStock(client, userId, { productId, newTotal, reaso
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// TRANSFERS between stores (cost-neutral: avg cost is company-wide, device cost travels with the device)
+// TRANSFERS carry source-store average cost or the device's own cost.
 // ═════════════════════════════════════════════════════════════════════════════
 async function createTransfer(client, userId, body) {
   const key = requireKey(body);
@@ -1041,7 +1048,7 @@ async function createTransfer(client, userId, body) {
   for (const w of work) {
     const product = products.get(w.productId);
     let qty = 1;
-    let costT4 = M.strToT4(product.avg_cost);
+    let costT4;
     if (w.serial) {
       if (seen.has(`s${w.serial.id}`)) throw AppError.badRequest(`items[${w.i}]: device listed twice.`, 'VALIDATION_ERROR');
       seen.add(`s${w.serial.id}`);
@@ -1054,6 +1061,7 @@ async function createTransfer(client, userId, body) {
       seen.add(`p${product.id}`);
       qty = int(w.it.quantity, `items[${w.i}].quantity`, { max: 1_000_000 });
       await assertAvailable(client, product, fromId, qty);
+      costT4 = await storeUnitCost(client, product, fromId);
     }
     const { rows: it } = await client.query(
       `INSERT INTO stock_transfer_items (transfer_id, product_id, serial_id, quantity) VALUES ($1,$2,$3,$4) RETURNING id`,

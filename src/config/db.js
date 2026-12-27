@@ -56,7 +56,7 @@ const withTransaction = async (callback) => {
         `SELECT set_config('app.current_user_id',$1,true), set_config('app.current_user_role',$2,true),
                 set_config('app.current_store_id',$3,true), set_config('app.store_scope',$4,true)`,
         [String(actor.id), actor.role === 'admin' ? 'admin' : 'cashier',
-          String(actor.storeId ?? ''), actor.isSuperuser === false ? 'member' : 'global']
+          String(actor.storeId ?? ''), actor.storeId || actor.isSuperuser === false ? 'member' : 'global']
       );
     }
     const result = await callback(client);

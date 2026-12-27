@@ -6,6 +6,9 @@ const AppError = require('../utils/AppError');
 const storeRoutes = {
   GET: [
     /^\/api\/(?:offers|products)(?:\/(?:categories|[1-9]\d*))?$/,
+    /^\/api\/products\/sku-lookup$/,
+    /^\/api\/inventory\/serials\/(?:available|resolve)$/,
+    /^\/api\/inventory\/(?:stock|valuation|alerts|movements)$/,
     /^\/api\/sessions(?:\/[1-9]\d*(?:\/(?:totals|stock|history))?)?$/,
     /^\/api\/sales\/(?:history\/[1-9]\d*|operations\/[0-9a-f-]+)$/,
     /^\/api\/settings\/(?:loyalty|receipt-print|barcode-print)$/,
@@ -14,11 +17,12 @@ const storeRoutes = {
     /^\/api\/sessions(?:\/[1-9]\d*\/close)?$/,
     /^\/api\/sales\/batch$/,
   ],
+  PUT: [/^\/api\/products\/[1-9]\d*\/store-listing$/],
 };
 
 function checkStoreRoute(req) {
   const path = (req.baseUrl + req.path).replace(/\/+$/, '');
-  if (req.user.isSuperuser || /^\/api\/(?:auth|stores)(?:\/|$)/.test(path)) return;
+  if ((req.user.isSuperuser && !req.user.storeId) || /^\/api\/(?:auth|stores)(?:\/|$)/.test(path)) return;
   if (!req.user.storeId) {
     throw AppError.forbidden('An active store membership is required.', 'STORE_REQUIRED');
   }

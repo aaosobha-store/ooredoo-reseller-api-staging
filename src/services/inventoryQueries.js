@@ -24,18 +24,22 @@ async function stockOverview(query) {
   const { rows } = await db.query(
     `SELECT p.id, p.sku, p.name, p.barcode, p.track_serial, p.unit, p.is_active,
             p.low_stock_threshold AS min_stock, p.reorder_level,
-            p.avg_cost, p.last_purchase_price, p.price AS sale_price,
+            COALESCE(b.cost / NULLIF(b.qty,0), b.last_avg, 0) AS avg_cost,
+            CASE WHEN $1::int IS NULL THEN p.last_purchase_price END AS last_purchase_price,
+            COALESCE(sp.price,p.price) AS sale_price,
             COALESCE(b.qty, 0)::int AS on_hand,
             COALESCE(rs.reserved, 0)::int AS reserved,
             (COALESCE(b.qty, 0) - COALESCE(rs.reserved, 0))::int AS available,
             COALESCE(oo.on_order, 0)::int AS on_order,
-            ROUND(CASE WHEN p.track_serial THEN COALESCE(sv.value, 0) ELSE COALESCE(b.qty, 0) * p.avg_cost END, 2) AS stock_value,
+            ROUND(CASE WHEN p.track_serial THEN COALESCE(sv.value, 0) ELSE COALESCE(b.cost, 0) END, 2) AS stock_value,
             br.name AS brand_name, pc.name AS category_name,
             COUNT(*) OVER() AS total_count
        FROM products p
        LEFT JOIN brands br ON br.id = p.brand_id
        LEFT JOIN product_categories pc ON pc.id = p.category_id
-       LEFT JOIN (SELECT product_id, SUM(quantity) AS qty FROM stock_balances
+       LEFT JOIN store_products sp ON sp.product_id=p.id AND sp.store_id=$1
+       LEFT JOIN (SELECT product_id, SUM(quantity) AS qty, SUM(quantity::numeric * avg_cost) AS cost,
+                         MAX(avg_cost) AS last_avg FROM stock_balances
                    WHERE ($1::int IS NULL OR store_id = $1) GROUP BY product_id) b ON b.product_id = p.id
        LEFT JOIN (SELECT product_id, COUNT(*) AS reserved FROM product_serials
                    WHERE status = 'reserved' AND ($1::int IS NULL OR store_id = $1) GROUP BY product_id) rs ON rs.product_id = p.id
@@ -43,8 +47,10 @@ async function stockOverview(query) {
                    WHERE status IN ('in_stock','reserved') AND ($1::int IS NULL OR store_id = $1) GROUP BY product_id) sv ON sv.product_id = p.id
        LEFT JOIN (SELECT pi.product_id, SUM(pi.quantity_ordered - pi.quantity_received) AS on_order
                     FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id
-                   WHERE pu.status IN ('ordered','partially_received') GROUP BY pi.product_id) oo ON oo.product_id = p.id
+                   WHERE pu.status IN ('ordered','partially_received') AND ($1::int IS NULL OR pu.store_id=$1)
+                   GROUP BY pi.product_id) oo ON oo.product_id = p.id
       WHERE ($2::int IS NULL OR p.id = $2)
+        AND ($1::int IS NULL OR sp.product_id IS NOT NULL)
         AND ($3::text IS NULL OR lower(p.name) LIKE $3 OR lower(p.sku) LIKE $3 OR lower(COALESCE(p.barcode,'')) LIKE $3)
       ORDER BY p.name
       LIMIT $4 OFFSET $5`,
@@ -65,10 +71,11 @@ async function valuation(query) {
   const { rows } = await db.query(
     `SELECT COALESCE(pc.name, '—') AS category_name,
             SUM(COALESCE(b.qty,0))::int AS units,
-            ROUND(SUM(CASE WHEN p.track_serial THEN COALESCE(sv.value,0) ELSE COALESCE(b.qty,0) * p.avg_cost END), 2) AS value
+            ROUND(SUM(CASE WHEN p.track_serial THEN COALESCE(sv.value,0) ELSE COALESCE(b.cost,0) END), 2) AS value
        FROM products p
        LEFT JOIN product_categories pc ON pc.id = p.category_id
-       LEFT JOIN (SELECT product_id, SUM(quantity) AS qty FROM stock_balances WHERE ($1::int IS NULL OR store_id=$1) GROUP BY product_id) b ON b.product_id = p.id
+       LEFT JOIN (SELECT product_id, SUM(quantity) AS qty, SUM(quantity::numeric * avg_cost) AS cost
+                    FROM stock_balances WHERE ($1::int IS NULL OR store_id=$1) GROUP BY product_id) b ON b.product_id = p.id
        LEFT JOIN (SELECT product_id, SUM(unit_cost) AS value FROM product_serials WHERE status IN ('in_stock','reserved') AND ($1::int IS NULL OR store_id=$1) GROUP BY product_id) sv ON sv.product_id = p.id
       GROUP BY pc.name ORDER BY value DESC NULLS LAST`, [storeId]);
   const total = rows.reduce((s, r) => s + Number(r.value || 0), 0);
@@ -86,11 +93,13 @@ async function alerts(query) {
        SELECT p.id, p.sku, p.name, p.track_serial, p.low_stock_threshold AS min_stock, p.reorder_level,
               COALESCE(b.qty,0)::int AS on_hand, COALESCE(oo.on_order,0)::int AS on_order
          FROM products p
+         LEFT JOIN store_products sp ON sp.product_id=p.id AND sp.store_id=$1
          LEFT JOIN (SELECT product_id, SUM(quantity) AS qty FROM stock_balances WHERE ($1::int IS NULL OR store_id=$1) GROUP BY product_id) b ON b.product_id = p.id
          LEFT JOIN (SELECT pi.product_id, SUM(pi.quantity_ordered - pi.quantity_received) AS on_order
                       FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id
-                     WHERE pu.status IN ('ordered','partially_received') GROUP BY pi.product_id) oo ON oo.product_id = p.id
-        WHERE p.is_active) x
+                     WHERE pu.status IN ('ordered','partially_received') AND ($1::int IS NULL OR pu.store_id=$1)
+                     GROUP BY pi.product_id) oo ON oo.product_id = p.id
+        WHERE p.is_active AND ($1::int IS NULL OR sp.is_active)) x
       WHERE on_hand = 0 OR on_hand <= COALESCE(min_stock, 0) OR (reorder_level IS NOT NULL AND on_hand <= reorder_level)
       ORDER BY on_hand, name`, [storeId]);
   return rows.map((r) => ({
@@ -190,8 +199,10 @@ async function listSerials(query) {
 /** Cashier-safe list: only sellable devices in the cashier's own store, no cost / supplier data. */
 async function availableSerials(productId, storeId) {
   const { rows } = await db.query(
-    `SELECT id, product_id, imei_1, imei_2, serial_number FROM product_serials
-      WHERE product_id = $1 AND store_id = $2 AND status = 'in_stock' ORDER BY id LIMIT 500`, [productId, storeId]);
+    `SELECT ps.id, ps.product_id, ps.imei_1, ps.imei_2, ps.serial_number FROM product_serials ps
+       JOIN store_products sp ON sp.product_id=ps.product_id AND sp.store_id=ps.store_id AND sp.is_active
+       JOIN products p ON p.id=ps.product_id AND p.is_active
+      WHERE ps.product_id=$1 AND ps.store_id=$2 AND ps.status='in_stock' ORDER BY ps.id LIMIT 500`, [productId, storeId]);
   return rows;
 }
 
@@ -338,6 +349,7 @@ async function rebuildBalances(client) {
   await client.query(
     `UPDATE products p SET stock_quantity = COALESCE((SELECT SUM(quantity) FROM stock_balances b WHERE b.product_id = p.id), 0)
       WHERE stock_quantity IS DISTINCT FROM COALESCE((SELECT SUM(quantity) FROM stock_balances b WHERE b.product_id = p.id), 0)`);
+  await client.query('SELECT recalculate_store_costs()');
   return reconcile(client);
 }
 

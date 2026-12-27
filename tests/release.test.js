@@ -281,7 +281,7 @@ test('store membership limits listing, shift access, stock and management', asyn
   await call(storeAdmin,'get','/sessions/'+shift.id).expect(404);
   await call(storeAdmin,'get','/sessions/'+shift.id+'/history').expect(404);
   await call(storeAdmin,'get','/products/'+product.id).set('X-Store-Id',cashier.store_id).expect(403);
-  assert.equal((await call(storeAdmin,'get','/products/'+product.id).expect(200)).body.data.stock_quantity,0);
+  await call(storeAdmin,'get','/products/'+product.id).expect(404);
   const path = '/stores/'+cashier.store_id+'/memberships/'+other.id;
   await call(storeAdmin,'put',path).send({role:'admin'}).expect(403);
   await call(importer,'put',path).send({role:'cashier'}).expect(200);
@@ -295,4 +295,47 @@ test('store membership limits listing, shift access, stock and management', asyn
   assert.ok([403,404].includes(foreignShift.status));
   await call(importer,'delete',path).expect(200);
   await call(updated,'get','/stores').expect(401);
+});
+
+test('store listings isolate availability and pricing, and checkout snapshots store cost', async () => {
+  const adminA = await actor('catalog-a','admin',cashier.store_id);
+  const cashierB = await actor('catalog-b','cashier',storeAdmin.store_id);
+  const fixture = await one(`INSERT INTO products(name,price,real_price,category_id)
+    SELECT $1,150,40,id FROM product_categories WHERE name='Inventory test category' RETURNING id`, ['Store-priced '+tag]);
+  const id = fixture.id;
+  const listing = '/products/'+id+'/store-listing';
+  const terms = {price:160, real_price:50, commission_amount:5, is_active:true};
+  await call(adminA,'put',listing).send({...terms,store_id:storeAdmin.store_id}).expect(403);
+  await call(cashierB,'put',listing).send(terms).expect(403);
+  await call(adminA,'put',listing).send(terms).expect(200);
+  await call(cashierB,'get','/products/'+id).expect(404);
+  await call(storeAdmin,'put',listing).send({...terms,price:225,commission_amount:8}).expect(200);
+  for (const [storeId, qty, cost] of [[adminA.store_id, 4, 40], [storeAdmin.store_id, 2, 100]]) {
+    await inv.tx(c=>inv.createAdjustment(c,importer.id,{
+      store_id:storeId, adjustment_type:'found', reason:'Independent store stock', idempotency_key:randomUUID(),
+      items:[{product_id:id, quantity_delta:qty, unit_cost:cost}],
+    }));
+  }
+  await inv.tx(c=>inv.createTransfer(c,importer.id,{
+    from_store_id:adminA.store_id, to_store_id:storeAdmin.store_id, idempotency_key:randomUUID(),
+    items:[{product_id:id,quantity:1}],
+  }));
+  const left = (await call(adminA,'get','/products/'+id).expect(200)).body.data;
+  const right = (await call(storeAdmin,'get','/products/'+id).expect(200)).body.data;
+  assert.deepEqual([left.price,left.stock_quantity,left.avg_cost],[160,3,40]);
+  assert.deepEqual([right.price,right.stock_quantity,right.avg_cost],[225,3,80]);
+  await call(storeAdmin,'put',listing).send({...terms,price:225,commission_amount:8,stock_quantity:4}).expect(200);
+  assert.equal((await call(adminA,'get','/products/'+id).expect(200)).body.data.stock_quantity,3);
+  await call(storeAdmin,'get','/inventory/stock?store_id='+adminA.store_id).expect(403);
+  const stock = (await call(storeAdmin,'get','/inventory/stock?product_id='+id).expect(200)).body.data.items[0];
+  assert.deepEqual([stock.on_hand,stock.sale_price,stock.stock_value],[4,225,320]);
+  const shiftB = await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[cashierB.id,cashierB.store_id]);
+  const buy = () => call(cashierB,'post','/sales/batch').set('Idempotency-Key',randomUUID())
+    .send({session_id:shiftB.id,items:[{type:'accessory',product_id:id,price:1}]});
+  await buy().expect(201);
+  const sale = await one('SELECT price_snapshot::float8,unit_cost_snapshot::float8,commission_snapshot::float8 FROM session_accessory_sales WHERE session_id=$1',[shiftB.id]);
+  assert.deepEqual(sale,{price_snapshot:225,unit_cost_snapshot:80,commission_snapshot:8});
+  await call(storeAdmin,'put',listing).send({...terms,price:225,is_active:false}).expect(200);
+  await buy().expect(404);
+  assert.equal((await call(adminA,'get','/products/'+id).expect(200)).body.data.is_active,true);
 });

@@ -33,7 +33,9 @@ router.delete('/categories/:id', authorize('admin'), productsController.deleteCa
 
 // ─── Product Routes ──────────────────────────────────────────────────────────
 router.get('/', productsController.listProducts);
+router.get('/sku-lookup', authorize('admin'), productsController.lookupMasterProduct);
 router.get('/:id', productsController.getProduct);
+router.put('/:id/store-listing', authorize('admin'), productsController.setStoreListing);
 
 router.post('/', authorize('admin'), productsController.createProduct);
 router.patch('/:id', authorize('admin'), productsController.updateProduct);

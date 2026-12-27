@@ -9,6 +9,18 @@ const { callOoredooApi } = require('../services/ooredooService');
 const operations = require('../services/operations');
 const inventory = require('../services/inventoryService');
 
+async function getStoreSaleProduct(client, productId, storeId) {
+  await client.query('SELECT id FROM products WHERE id=$1 FOR UPDATE', [productId]);
+  const { rows: [product] } = await client.query(
+    `SELECT p.name AS product_name, sp.price, sp.real_price, sp.commission_amount, pc.name AS category_name
+       FROM products p JOIN store_products sp ON sp.product_id=p.id AND sp.store_id=$2
+       JOIN product_categories pc ON pc.id=p.category_id
+      WHERE p.id=$1 AND p.is_active AND sp.is_active FOR SHARE OF sp`, [productId, storeId]
+  );
+  if (!product) throw AppError.notFound('Product is not listed for sale at this store.');
+  return product;
+}
+
 const resolveActiveSession = async (sessionId, cashierId, client = db, storeId = null) => {
   const { rows } = await client.query(`SELECT cs.* FROM cashier_sessions cs WHERE cs.id = $1 AND cs.cashier_id = $2
     AND ($3::int IS NULL OR cs.store_id=$3)`, [sessionId, cashierId, storeId]);
@@ -339,10 +351,7 @@ const recordAccessorySale = asyncHandler(async (req, res) => {
       customerName = `${cRows[0].first_name} ${cRows[0].last_name}`;
     }
 
-    const { rows: prodRows } = await client.query(`SELECT p.name as product_name, p.price, p.real_price, p.commission_amount, pc.name as category_name FROM products p JOIN product_categories pc ON pc.id = p.category_id WHERE p.id = $1`, [productId]);
-    if (!prodRows[0]) throw AppError.notFound('Product not found.');
-
-    const product = prodRows[0];
+    const product = await getStoreSaleProduct(client, productId, storeId);
     const maxDiscountAllowed = Number(product.price) - Number(product.real_price);
 
     if (discountAmount > maxDiscountAllowed) {
@@ -701,13 +710,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
         newBalance = loyaltyRes.newBalance;
       } else if (itemType === 'accessory') {
         const productId = parseId(item.product_id, `items[${idx}].product_id`);
-        const { rows: prodRows } = await client.query(
-          `SELECT p.name as product_name, p.price, p.real_price, p.commission_amount, pc.name as category_name FROM products p JOIN product_categories pc ON pc.id = p.category_id WHERE p.id = $1`,
-          [productId]
-        );
-        if (!prodRows[0]) throw AppError.notFound('Product not found.');
-
-        const product = prodRows[0];
+        const product = await getStoreSaleProduct(client, productId, storeId);
         const maxDiscountAllowed = Number(product.price) - Number(product.real_price);
         if (discountAmount > maxDiscountAllowed) {
           throw AppError.badRequest(
