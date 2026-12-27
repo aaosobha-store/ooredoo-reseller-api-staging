@@ -81,6 +81,8 @@ async function kickoff() {
   const actors = [];
   await pg.connect();
   try {
+    const lock = await one(pg,"SELECT pg_try_advisory_lock(hashtext('render-staging-staff-validation')) AS acquired");
+    check(lock.acquired,'Another staff validation is active');
     const fixture = await one(pg,`SELECT s.id AS store_id,p.id AS product_id,b.quantity,p.price
       FROM stores s JOIN stock_balances b ON b.store_id=s.id JOIN products p ON p.id=b.product_id
       WHERE s.name='Render staging synthetic store' AND p.name='Synthetic cable'`);
@@ -166,6 +168,10 @@ async function kickoff() {
     checks.push('cashier opened or resumed a synthetic register');
 
     phase='accessory checkout in POS';
+    const priorSale = await one(pg,`SELECT COUNT(*)::int AS count FROM session_accessory_sales sale
+      JOIN cashier_sessions shift ON shift.id=sale.session_id
+      WHERE shift.cashier_id=$1 AND sale.product_id=$2`,[cashier.id,fixture.product_id]);
+    check(priorSale.count===0,'This fixture already recorded its synthetic sale. Refusing another charge.');
     const before = await qty();
     await sell.click();
     await page.getByRole('button',{name:/Synthetic cable/}).click();
