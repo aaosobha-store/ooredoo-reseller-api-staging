@@ -1023,6 +1023,14 @@ const getSessionHistory = asyncHandler(async (req, res) => {
     WHERE r.session_id = $1
     ORDER BY created_at DESC
   `, [sessionId, ptVal]);
+  if (req.user.storeId) {
+    for (const row of rows) {
+      delete row.customer_id;
+      delete row.customer_name;
+      delete row.customer_phone;
+      delete row.new_points_balance;
+    }
+  }
   res.json({ success: true, data: rows });
 });
 

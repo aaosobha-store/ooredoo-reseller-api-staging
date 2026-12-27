@@ -115,6 +115,9 @@ test('concurrent accessory checkout has one stock movement and one sale', async 
   assert.equal((await one('SELECT count(*)::int n FROM session_accessory_sales WHERE session_id=$1',[shift.id])).n,1);
   assert.equal((await one('SELECT count(*)::int n FROM stock_movements WHERE product_id=$1 AND quantity_out=1',[product.id])).n,1);
   assert.equal((await one('SELECT stock_quantity FROM products WHERE id=$1',[product.id])).stock_quantity,1);
+  const history = await call(cashier,'get','/sales/history/'+shift.id).expect(200);
+  assert.ok(history.body.data.some(row=>row.type==='accessory'));
+  assert.ok(history.body.data.every(row=>!Object.hasOwn(row,'new_points_balance') && !Object.hasOwn(row,'customer_phone')));
 });
 
 test('cashiers can only post to their own shift and unscoped returns remain disabled', async () => {
