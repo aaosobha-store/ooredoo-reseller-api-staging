@@ -24,16 +24,14 @@ const { eventSummary, redact } = require('../src/utils/privacy');
 const { errorHandler } = require('../src/middleware/errorHandler');
 const inv = require('../src/services/inventoryService');
 
-const received = Promise.withResolvers();
-const confirm = Promise.withResolvers();
 let charges = 0;
-// Replace only the external transport before the router imports it.
-require('../src/services/ooredooService').callOoredooApi = async () => {
-  charges++;
-  received.resolve();
-  await confirm.promise;
-  return { status: 200, data: { code: 0, message: 'Synthetic confirmation' } };
-};
+const storeAhla = require('../src/services/storeAhla');
+const fake = require('../src/services/syntheticAhla').createSyntheticAhla();
+const { encryptSecret } = require('../src/utils/mfa');
+storeAhla.prepare = storeAhla.createDispatcher({
+  login: fake.login,
+  dispatch: (...args) => { charges++; return fake.dispatch(...args); },
+});
 const app = express();
 app.use(express.json());
 for (const [route, file] of Object.entries({
@@ -76,7 +74,7 @@ before(async () => {
   await inv.tx(c => inv.createAdjustment(c,admin.id,{store_id:store.id,adjustment_type:'found',
     reason:'Test opening stock',idempotency_key:randomUUID(),items:[{product_id:product.id,quantity_delta:2}]}));
 });
-after(async () => { confirm.resolve(); await Promise.all([db.pool.end(),fixtures.end()]); });
+after(async () => { await Promise.all([db.pool.end(),fixtures.end()]); });
 
 test('store onboarding and cashier accounts follow the administrative hierarchy', async () => {
   const name = 'Onboarding ' + tag;
@@ -163,12 +161,12 @@ test('customers, loyalty rules and linked checkout stay within the selected stor
   assert.equal(foreign.rowCount,0);
 });
 
-test('store staff cannot call the shared provider and retrying a sale returns one receipt', async () => {
+test('store staff cannot submit an arbitrary provider request and retrying a sale returns one receipt', async () => {
   const key = randomUUID();
   const send = () => call(cashier,'post','/sales/proxy/nbservice').set('Idempotency-Key',key).send({msg:'synthetic'});
   const denied = await send();
-  assert.equal(denied.status,403);
-  assert.equal(denied.body.code,'STORE_SCOPE_REQUIRED');
+  assert.equal(denied.status,400);
+  assert.equal(denied.body.code,'AHLA_INVALID_STEP');
   assert.equal(charges,0);
 
   await db.query("INSERT INTO sim_balances(owner_type,owner_id,quantity) VALUES('store',$1,2) ON CONFLICT (owner_type,owner_id) DO UPDATE SET quantity=sim_balances.quantity+2",[cashier.store_id]);
@@ -412,9 +410,38 @@ test('rejects unkeyed batch and scoped provider requests before creating any ope
   const response = await call(cashier, 'post', '/sales/batch')
     .send({ session_id: shift.id, items: [{ type: 'storm', amount: 70 }] }).expect(400);
   assert.equal(response.body.code, 'OPERATION_KEY_REQUIRED');
-  await call(cashier, 'post', '/sales/proxy/nbservice').send({ msg: 'synthetic' }).expect(403);
+  await call(cashier, 'post', '/sales/proxy/nbservice').send({ msg: 'synthetic' }).expect(400);
   assert.deepEqual(await operations(), before);
   assert.equal(charges, providerCalls);
+});
+
+test('Ahla uses each store account and server PIN while keeping sessions and retries scoped', async () => {
+  const path = '/sales/proxy/nbservice';
+  const send = (user,body,key=randomUUID()) => call(user,'post',path).set('Idempotency-Key',key).send(body);
+  const start = {service_code:'*580#',session_id:'',msg:'1'};
+  await send(cashier,start).expect(409);
+  for (const [user,suffix,pin] of [[cashier,'21','0012'],[other,'22','0098']]) {
+    await fixtures.query('UPDATE stores SET ahla_credentials_enc=$1 WHERE id=$2',
+      [encryptSecret(JSON.stringify({phone:'+2135550000'+suffix,password:'stage-ahla-0123456789abcdef:'+pin,pin})),user.store_id]);
+  }
+  const previous = charges;
+  await send(cashier,{...start,service_code:'*582#'}).expect(400);
+  const [a,b] = await Promise.all([send(cashier,start),send(other,start)]);
+  assert.equal(a.status,200);
+  assert.equal(b.status,200);
+  const session = response => ({ service_code:'', session_id:response.body.data.nb_session_id, msg:'' });
+  const left = session(a), right = session(b);
+  assert.notEqual(left.session_id,right.session_id);
+  await send(other,left).expect(409);
+  await send(cashier,{...left,msg:'1234'}).expect(400);
+  const key = randomUUID();
+  const finish = await send(cashier,left,key).expect(200);
+  const replay = await send(cashier,left,key).expect(200);
+  assert.deepEqual(replay.body,finish.body);
+  const finishOther = await send(other,right).expect(200);
+  assert.match(JSON.stringify(finish.body),/fixture 21/);
+  assert.match(JSON.stringify(finishOther.body),/fixture 22/);
+  assert.equal(charges-previous,4);
 });
 
 test('store membership limits listing, shift access, stock and management', async () => {

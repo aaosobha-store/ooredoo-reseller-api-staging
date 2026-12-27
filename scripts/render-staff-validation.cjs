@@ -100,7 +100,7 @@ async function kickoff() {
     const version=await one(pg,'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
     check(version.name==='1000000000015_store_onboarding','Unexpected migration version');
     console.log(JSON.stringify({check:'store-onboarding-migration',version:version.name}));
-    await pause(110000);
+    await pause(105000);
     phase='prepare synthetic Head Office account';
     const tag=randomBytes(5).toString('hex');
     const syntheticPhone=p=>'+213'+p+String(parseInt(tag,16)%100000000).padStart(8,'0');
@@ -119,7 +119,7 @@ async function kickoff() {
     await adminLogin(headPage,head);
     phase='create store and Store Admin through POS';
     await headPage.goto(posOrigin+'/admin/stores',{waitUntil:'domcontentloaded'});
-    const body={name:storeName,ahla_phone:syntheticPhone(7),ahla_password:randomBytes(20).toString('base64url'),ahla_pin:'0123',
+    const body={name:storeName,ahla_phone:'+213555000031',ahla_password:'stage-ahla-'+randomBytes(8).toString('hex')+':0123',ahla_pin:'0123',
       full_name:'Synthetic Store Admin',username:admin.username,phone:syntheticPhone(5),password:admin.password};
     for(const [name,value] of Object.entries(body)) await headPage.locator('input[name="'+name+'"]').fill(value);
     const onboarding=apiResponse(headPage,'/stores/onboard');
@@ -158,6 +158,24 @@ async function kickoff() {
     check(audit.status===200 && audit.body.data.some(row=>row.description==='Created cashier'),'Store audit entry missing');
     checks.push('Store Admin enrolled MFA, created cashier, deactivated and reactivated cashier, and saw audit entry');
     checks.push('Foreign store staff request was denied');
+    phase='create second synthetic Ahla store';
+    const secondAdmin=makeActor('second-admin');
+    const secondCashier=makeActor('second-cashier');
+    const second=await api(headPage,'/stores/onboard',{method:'POST',body:{
+      name:storeName+' alternate',ahla_phone:'+213555000032',
+      ahla_password:'stage-ahla-'+randomBytes(8).toString('hex')+':0789',ahla_pin:'0789',
+      admin:{username:secondAdmin.username,full_name:'Synthetic Alternate Admin',phone:syntheticPhone(7),password:secondAdmin.password}
+    }});
+    check(second.status===201,'Alternate store onboarding returned HTTP '+second.status);
+    actors.push(second.body.data.admin.id);
+    const secondStore=second.body.data.store.id;
+    const secondStaff=await api(headPage,'/stores/staff',{method:'POST',headers:{'X-Store-Id':String(secondStore)},body:{
+      username:secondCashier.username,full_name:'Synthetic Alternate Cashier',phone:'+2137'+String((parseInt(tag,16)+1)%100000000).padStart(8,'0'),
+      password:secondCashier.password
+    }});
+    check(secondStaff.status===201,'Alternate cashier creation returned HTTP '+secondStaff.status);
+    actors.push(secondStaff.body.data.id);
+
     phase='seed one synthetic accessory at the new store';
     const fixture=await one(pg,`SELECT id AS product_id FROM products WHERE name='Synthetic cable' AND is_active AND NOT track_serial`);
     check(fixture,'Synthetic accessory fixture missing');
@@ -175,6 +193,28 @@ async function kickoff() {
     const me=await api(page,'/auth/me');
     check(me.status===200 && me.body.data.storeId===store.id,'Cashier is in the wrong store');
     check((await api(page,'/stores/staff')).status===403,'Cashier could access the staff directory');
+    phase='synthetic Ahla account and session isolation';
+    const alternatePage=await newPage();
+    expectStatus(await login(alternatePage,secondCashier),200);
+    await alternatePage.waitForURL('**/pos');
+    const send=(tab,body,key=randomUUID())=>api(tab,'/sales/proxy/nbservice',{method:'POST',body,headers:{'Idempotency-Key':key}});
+    const start={service_code:'*580#',session_id:'',msg:'1'};
+    check((await send(page,{...start,service_code:'*582#'})).status===400,'Unsupported service code was accepted');
+    const [initial,otherInitial]=await Promise.all([send(page,start),send(alternatePage,{...start,service_code:'*585#'})]);
+    check(initial.status===200 && otherInitial.status===200,'Synthetic Ahla start failed: '+initial.status+'/'+otherInitial.status);
+    const next=r=>({service_code:'',session_id:r.body.data?.nb_session_id,msg:''});
+    const first=next(initial), secondStep=next(otherInitial);
+    check(first.session_id && secondStep.session_id && first.session_id!==secondStep.session_id,'Provider session IDs were not isolated');
+    check((await send(alternatePage,first)).status===409,'Foreign continuation was accepted');
+    check((await send(page,{...first,msg:'9999'})).status===400,'Client PIN was accepted');
+    const idempotencyKey=randomUUID();
+    const [done,otherDone]=await Promise.all([send(page,first,idempotencyKey),send(alternatePage,secondStep)]);
+    check(done.status===200 && done.body.data?.text?.[0]?.[1]?.endsWith('31'),'First store credentials were not used');
+    check(otherDone.status===200 && otherDone.body.data?.text?.[0]?.[1]?.endsWith('32'),'Second store credentials were not used');
+    const repeated=await send(page,first,idempotencyKey);
+    assert.deepEqual(repeated,done);
+    checks.push('Two stores used distinct synthetic Ahla accounts and server PINs concurrently; cross-store continuation and client PIN denied; same-key replay matched');
+    phase='open register after Ahla verification';
     const opened=apiResponse(page,'/sessions');
     await page.getByRole('button',{name:/open.*register/i}).click();
     expectStatus(await opened,201);
@@ -215,9 +255,9 @@ async function kickoff() {
 }
 kickoff().then(result=>{
   state='passed';
-  console.log(JSON.stringify({check:'hosted-role-onboarding',status:state,checks,...result,accountsDisabled:true}));
+  console.log(JSON.stringify({check:'hosted-store-ahla',status:state,checks,...result,accountsDisabled:true}));
 }).catch(error=>{
   state='failed';
-  console.log(JSON.stringify({check:'hosted-role-onboarding',status:state,phase,
+  console.log(JSON.stringify({check:'hosted-store-ahla',status:state,phase,
     error:error.name==='TimeoutError'?'UI or network timeout':String(error.code||error.message).split('\n')[0].slice(0,150),checks}));
 });

@@ -1,0 +1,123 @@
+'use strict';
+
+const axios = require('axios');
+const https = require('node:https');
+const { randomUUID } = require('node:crypto');
+const db = require('../config/db');
+const { decryptSecret } = require('../utils/mfa');
+const { parseOoredooResponse } = require('./Ooredooparser');
+const AppError = require('../utils/AppError');
+
+const starts = new Set(['*580#', '*585#']);
+const agents = new https.Agent({ family: 4 });
+const endpoint = 'https://apps.ooredoo.dz/carrier-prod/api/';
+const base = { app_id: 'ussd_app' };
+const liveProvider = {
+  async login({ phone, password }) {
+    const response = await axios.post(endpoint + 'login', {
+      ...base, username: phone, password, isdevice: false, device: false, lang: null, app_revision: null,
+    }, { httpsAgent: agents, timeout: 15000, maxRedirects: 0 });
+    const cookies = response.headers['set-cookie'];
+    if (response.data?.code !== 0 || !cookies?.length) throw new Error('Ahla login failed');
+    return cookies.map(cookie => cookie.split(';')[0]).join('; ');
+  },
+  async dispatch(cookie, body) {
+    const response = await axios.post(endpoint + 'nbservice', body, {
+      httpsAgent: agents, timeout: 30000, maxRedirects: 0, validateStatus: () => true,
+      headers: { Cookie: cookie },
+    });
+    if (response.status < 200 || response.status >= 300 || response.data?.auth === false ||
+        response.data?.code === 401) throw new Error('Ahla provider did not confirm the step');
+    return response.data;
+  },
+};
+
+function validate(body) {
+  const { service_code = '', session_id = '', msg = '' } = body || {};
+  if (typeof service_code !== 'string' || typeof session_id !== 'string' || typeof msg !== 'string' ||
+      msg.length > 40 || (session_id ? !/^[a-f0-9-]{36}$/i.test(session_id) || service_code : !starts.has(service_code) || msg !== '1')) {
+    throw AppError.badRequest('Invalid or unsupported Ahla request.', 'AHLA_INVALID_STEP');
+  }
+  return { service_code, session_id, msg };
+}
+
+const denied = () => AppError.conflict('Start a new Ahla session in this store.', 'AHLA_SESSION_LOST');
+function stepInput(session, msg, pin) {
+  if (session.promptType === 'pin') {
+    if (msg === '') return pin;
+  } else if (session.options.length) {
+    if (session.options.some(option => option.id === msg && /^\d{1,5}$/.test(msg))) return msg;
+  } else if (session.promptType === 'customer_number' && /^0[567]\d{8}$/.test(msg)) return msg;
+  else if (session.promptType === 'amount' && /^\d{1,7}(\.\d{1,2})?$/.test(msg) && Number(msg) > 0) return msg;
+  else if (session.promptType === 'confirm' && msg === '1') return msg;
+  else if (session.promptType === 'loan_decision' && ['1','2'].includes(msg)) return msg;
+  throw AppError.badRequest('This response is unavailable for the current Ahla step.', 'AHLA_INVALID_STEP');
+}
+
+function publicReply(reply, handle, credentials, pinStep) {
+  if (!reply || typeof reply.code !== 'number') throw new Error('Invalid Ahla reply');
+  if (reply.code !== 0) return { code: 1, message: 'Ahla rejected the request.' };
+  const parsed = parseOoredooResponse(reply);
+  if (parsed.continues && !parsed.sessionId) throw new Error('Ahla reply has no session ID');
+  const clean = value => {
+    let text = String(value ?? '').slice(0, 2000);
+    for (const secret of [credentials.phone, credentials.password]) text = text.split(secret).join('[redacted]');
+    if (pinStep) text = text.replaceAll(credentials.pin, '[redacted]');
+    return text;
+  };
+  const entries = Array.isArray(reply.data?.text) ? reply.data.text.slice(0, 80) : [];
+  return { code: 0, data: { nb_session_id: handle, session_continue: parsed.continues ? 1 : 0,
+    text: entries.map(entry => Array.isArray(entry) ? [clean(entry[0]),clean(entry[1])] : clean(entry)) } };
+}
+
+function createDispatcher(provider = liveProvider) {
+  const lines = new Map();
+  return async function prepare(user, body) {
+    if (!user.storeId || user.role !== 'cashier') throw AppError.forbidden('An active cashier store is required.');
+    const payload = validate(body);
+    const { rows: [row] } = await db.query('SELECT ahla_credentials_enc FROM stores WHERE id=$1 AND is_active', [user.storeId]);
+    const encrypted = row?.ahla_credentials_enc;
+    if (!encrypted) throw AppError.conflict('Ahla is not configured for this store.', 'AHLA_NOT_CONFIGURED');
+    const credentials = JSON.parse(decryptSecret(encrypted));
+    const key = credentials.phone;
+
+    return async () => {
+      const now = Date.now();
+      for (const [phone, state] of lines) if (!state.inFlight && state.expires <= now) lines.delete(phone);
+      const prior = lines.get(key);
+      if (prior?.inFlight) throw AppError.conflict('An Ahla step is in progress.', 'AHLA_BUSY');
+      const continuing = Boolean(payload.session_id);
+      if (continuing && (!prior || prior.handle !== payload.session_id || prior.userId !== user.id ||
+          prior.storeId !== user.storeId || prior.encrypted !== encrypted)) throw denied();
+      if (!continuing && prior && (prior.storeId !== user.storeId || prior.userId !== user.id)) {
+        throw AppError.conflict('The Ahla line is busy.', 'AHLA_BUSY');
+      }
+      const msg = continuing ? stepInput(prior, payload.msg, credentials.pin) : payload.msg;
+      const state = continuing ? prior : {
+        handle: randomUUID(), userId: user.id, storeId: user.storeId, encrypted, expires: now + 65000,
+      };
+      state.inFlight = true;
+      lines.set(key,state);
+      try {
+        if (!continuing) state.cookie = await provider.login(credentials);
+        const reply = await provider.dispatch(state.cookie, {
+          ...base, service_code: payload.service_code, session_id: continuing ? state.providerSession : '',
+          msg, session_continue: '1', cache_enable: false,
+        });
+        const data = publicReply(reply,state.handle,credentials,continuing && state.promptType === 'pin');
+        const parsed = parseOoredooResponse(reply);
+        if (parsed.ok && parsed.continues) Object.assign(state,{
+          providerSession: parsed.sessionId, promptType: parsed.promptType, options: parsed.options,
+          expires: Date.now() + 65000, inFlight: false,
+        });
+        else lines.delete(key);
+        return { status: 200, data };
+      } catch {
+        lines.delete(key);
+        throw new Error('Ahla provider confirmation pending');
+      }
+    };
+  };
+}
+
+module.exports = { createDispatcher, prepare: createDispatcher() };

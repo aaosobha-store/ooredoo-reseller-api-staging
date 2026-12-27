@@ -5,7 +5,7 @@ const AppError = require('../utils/AppError');
 const { asyncHandler, sendCreated, sendSuccess } = require('../utils/asyncHandler');
 const { audit } = require('../utils/audit');
 const { requireFields, parseId, parsePositiveNumber, validateAmount, validateVoidReason } = require('../utils/validators');
-const { callOoredooApi } = require('../services/ooredooService');
+const storeAhla = require('../services/storeAhla');
 const operations = require('../services/operations');
 const inventory = require('../services/inventoryService');
 
@@ -1110,16 +1110,17 @@ const voidTransaction = asyncHandler(async (req, res) => {
 
 const proxyNbservice = asyncHandler(async (req, res) => {
   res.set('Cache-Control', 'no-store');
+  const dispatch = await storeAhla.prepare(req.user, req.body);
   const operation = await operations.claim(db, req, 'ussd');
   if (operation?.replay) return res.status(operation.replay.status).json(operation.replay.data);
   let response;
   try {
-    response = await callOoredooApi(req.body, { owner: `user:${req.user.id}` });
+    response = await dispatch();
   } catch (error) {
-    if (error.code === 'OOREDOO_LINE_BUSY') {
-      // The line was not acquired, so no request was dispatched.
+    if (error.isOperational) {
+      // Validation and line ownership failed before a provider call.
       await db.query('DELETE FROM pos_operations WHERE cashier_id=$1 AND operation_id=$2', operation.ids);
-      throw AppError.conflict(error.message, 'OOREDOO_LINE_BUSY');
+      throw error;
     }
     throw AppError.conflict('Provider confirmation pending.', 'OPERATION_PENDING');
   }

@@ -20,6 +20,7 @@ const storeRoutes = {
     /^\/api\/customers(?:\/bulk-upload|\/[1-9]\d*\/(?:adjust-points|check-in))?$/,
     /^\/api\/sessions(?:\/[1-9]\d*\/close)?$/,
     /^\/api\/sales\/batch$/,
+    /^\/api\/sales\/proxy\/nbservice$/,
     /^\/api\/purchases(?:\/[1-9]\d*\/(?:confirm|cancel|receive))?$/,
     /^\/api\/inventory\/(?:customer-returns(?:\/[1-9]\d*\/inspect)?|supplier-returns|transfers)$/,
   ],
