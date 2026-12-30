@@ -24,7 +24,7 @@ const checks = [];
 const server = createServer((req, res) => {
   if (req.url !== '/health') return res.writeHead(404).end();
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ status: state }));
+  res.end(JSON.stringify({ status: state, phase, checks }));
 });
 server.listen(Number(process.env.PORT || 10000), '0.0.0.0');
 
@@ -35,6 +35,8 @@ async function one(pg, query, args = []) {
   return (await pg.query(query, args)).rows[0];
 }
 
+const tokensByPage=new WeakMap();
+const cspViolations=[];
 const apiResponse = (page, path, method='POST') =>
   page.waitForResponse(response => response.url() === apiOrigin+'/api'+path && response.request().method() === method);
 
@@ -57,15 +59,14 @@ function expectStatus(response, status) {
 }
 
 async function api(page, path, options = {}) {
-  return page.evaluate(async ({apiOrigin,path,options}) => {
-    const token = localStorage.getItem('accessToken');
+  return page.evaluate(async ({apiOrigin,path,options,token}) => {
     const headers = {...options.headers};
     if (token) headers.Authorization = 'Bearer '+token;
     if (options.body !== undefined) headers['Content-Type'] = 'application/json';
     const r = await fetch(apiOrigin+'/api'+path, { method:options.method??'GET', headers,
       credentials:'include', body:options.body === undefined ? undefined : JSON.stringify(options.body) });
     return { status:r.status, body:await r.json() };
-  }, {apiOrigin,path,options});
+  }, {apiOrigin,path,options,token:tokensByPage.get(page)});
 }
 
 async function adminLogin(page, actor) {
@@ -87,23 +88,20 @@ async function kickoff() {
     await pause(35000);
     const lock=await one(pg,"SELECT pg_try_advisory_lock(hashtext('render-staging-staff-validation')) AS acquired");
     check(lock.acquired,'Another staging rehearsal is active');
-    phase='migration 015';
-    const old=await one(pg,'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    if(old.name==='1000000000015_store_onboarding'){
+    phase='backup, restore rehearsal and migrations 17-20';
+    await require('./render-enhancement-migrate.cjs')(pg,url);
+    phase='wait for matching API and frontend deployments';
+    const deadline=Date.now()+30*60*1000;
+    let ready=false;
+    while(Date.now()<deadline){
       try {
-        execFileSync(process.execPath,['./node_modules/node-pg-migrate/bin/node-pg-migrate.js','-d','DATABASE_URL','up','1'],
-          {env:{...process.env,DATABASE_URL:url.toString()},stdio:'pipe',timeout:60000});
-      } catch (error) {
-        const code=String(error.stderr||'').match(/\b(?:code|SQLSTATE)\s*:\s*['"]?([0-9A-Z]{5})/i)?.[1];
-        throw new Error('Migration 016 failed' + (code ? ' SQLSTATE '+code : ''));
-      }
+        const health=await (await fetch(apiOrigin+'/health',{signal:AbortSignal.timeout(15000)})).json();
+        const release=await (await fetch(posOrigin+'/release.json',{signal:AbortSignal.timeout(15000)})).json();
+        if(health.revision===process.env.RENDER_GIT_COMMIT && release.enhancements && release.revision){ready=true;break;}
+      } catch {}
+      await pause(10000);
     }
-    const version=await one(pg,'SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
-    check(version.name==='1000000000016_store_ahla_balances','Unexpected migration version');
-    await pg.query('GRANT SELECT, INSERT ON store_ahla_balances TO pos_runtime');
-    await pg.query('GRANT USAGE, SELECT ON SEQUENCE store_ahla_balances_id_seq TO pos_runtime');
-    console.log(JSON.stringify({check:'store-balance-migration',version:version.name}));
-    await pause(old.name===version.name ? 5000 : 105000);
+    check(ready,'Matching release did not become ready');
     phase='prepare synthetic Head Office account';
     const tag=randomBytes(5).toString('hex');
     const syntheticPhone=p=>'+213'+p+String(parseInt(tag,16)%100000000).padStart(8,'0');
@@ -116,7 +114,17 @@ async function kickoff() {
     const admin=makeActor('admin');
     const cashier=makeActor('cashier');
     browser=await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,timeout:30000,args:['--no-sandbox','--disable-dev-shm-usage']});
-    const newPage=async()=>{const page=await (await browser.newContext()).newPage();page.setDefaultTimeout(50000);return page;};
+    const newPage=async()=>{
+      const page=await (await browser.newContext()).newPage();page.setDefaultTimeout(50000);
+      await page.exposeFunction('reportCspViolation',()=>cspViolations.push('blocked'));
+      await page.addInitScript(()=>document.addEventListener('securitypolicyviolation',e=>{if(e.disposition==='enforce')window.reportCspViolation();}));
+      page.on('response',async response=>{
+        if(response.url().startsWith(apiOrigin+'/api/auth/')) {
+          try { const token=(await response.json()).data?.accessToken; if(token)tokensByPage.set(page,token); } catch {}
+        }
+      });
+      return page;
+    };
     const headPage=await newPage();
     phase='Head Office sign-in and MFA';
     await adminLogin(headPage,head);
@@ -197,7 +205,7 @@ async function kickoff() {
     expectStatus(uiSnapshot,200);
     await adminPage.getByText('Opening balance recorded. Sync again to compare.').waitFor();
     const firstA={status:uiSnapshot.status(),value:(await uiSnapshot.json()).data};
-    const tokens=await Promise.all([adminPage,headPage].map(tab=>tab.evaluate(()=>localStorage.getItem('accessToken'))));
+    const tokens=[adminPage,headPage].map(tab=>tokensByPage.get(tab));
     check(tokens.every(Boolean),'Finance verification needs both authenticated roles');
     const finance=async (index,path,method='GET',storeHeader=null)=>{
       const headers={Authorization:'Bearer '+tokens[index]};
@@ -215,10 +223,19 @@ async function kickoff() {
     const me=await api(page,'/auth/me');
     check(me.status===200 && me.body.data.storeId===store.id,'Cashier is in the wrong store');
     check((await api(page,'/stores/staff')).status===403,'Cashier could access the staff directory');
+    phase='open cashier register';
+    const opened=apiResponse(page,'/sessions');
+    await page.getByRole('button',{name:/open.*register/i}).click();
+    const openResult=await opened;
+    expectStatus(openResult,201);
+    const register=(await openResult.json()).data;
     phase='synthetic Ahla account and session isolation';
     const alternatePage=await newPage();
     expectStatus(await login(alternatePage,secondCashier),200);
     await alternatePage.waitForURL('**/pos');
+    const alternateOpened=apiResponse(alternatePage,'/sessions');
+    await alternatePage.getByRole('button',{name:/open.*register/i}).click();
+    expectStatus(await alternateOpened,201);
     console.log(JSON.stringify({check:'ahla-rehearsal-phase',phase:'two cashier accounts signed in'}));
     const send=(tab,body,key=randomUUID())=>api(tab,'/sales/proxy/nbservice',{method:'POST',body,headers:{'Idempotency-Key':key}});
     const start={service_code:'*580#',session_id:'',msg:'1'};
@@ -239,12 +256,6 @@ async function kickoff() {
     checks.push('Two stores used distinct synthetic Ahla accounts and server PINs concurrently; cross-store continuation and client PIN denied; same-key replay matched');
     await alternatePage.context().close();
     console.log(JSON.stringify({check:'ahla-rehearsal-phase',phase:'synthetic Ahla checks passed'}));
-    phase='open register after Ahla verification';
-    const opened=apiResponse(page,'/sessions');
-    await page.getByRole('button',{name:/open.*register/i}).click();
-    const openResult=await opened;
-    expectStatus(openResult,201);
-    const register=(await openResult.json()).data;
     phase='sync and reconcile first observations';
     const aSync=()=>finance(0,'/pool/sync','POST');
     const bSync=()=>finance(1,'/pool/sync','POST',secondStore);
@@ -297,6 +308,11 @@ async function kickoff() {
     const closed=await api(page,'/sessions/'+request.postDataJSON().session_id+'/close',{method:'POST',body:{closing_cash:Number(receipt.amount)+75}});
     check(closed.status===200,'Closing register returned HTTP '+closed.status);
     checks.push('Synthetic register closed');
+    check(await page.evaluate(()=>localStorage.getItem('accessToken'))===null,'Access token persisted in local storage');
+    await page.reload({waitUntil:'networkidle'});
+    check((await api(page,'/auth/me')).status===200,'Cookie refresh after reload failed');
+    check(cspViolations.length===0,'Blocking CSP violation');
+    checks.push('Memory-only access token, cookie refresh after reload and enforced CSP passed');
     return {store:store.id,stockBefore:before.quantity,stockAfter:after.quantity,saleCount:sale.n};
   } finally {
     if(actors.length){

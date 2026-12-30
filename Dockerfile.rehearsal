@@ -1,5 +1,5 @@
 FROM node:24-bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates && apt-get clean
+RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates postgresql-client && apt-get clean
 RUN npm install --prefix /opt/staging-browser --no-package-lock --no-save playwright-core@1.61.1
 WORKDIR /app
 COPY package*.json ./

@@ -8,6 +8,7 @@ RUN npm ci --omit=dev
 COPY src/ ./src/
 COPY migrations/ ./migrations/
 COPY database/ ./database/
+COPY scripts/render-staging-start.cjs ./scripts/render-staging-start.cjs
 
 USER node
 EXPOSE 3001

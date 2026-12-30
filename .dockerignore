@@ -6,7 +6,11 @@ ooredoo-pos-client/dist
 *.log
 .git
 
-scripts/
+scripts/*
+!scripts/render-staging-start.cjs
+!scripts/render-staff-validation.cjs
+!scripts/render-enhancement-migrate.cjs
+!scripts/runtime-grants.sql
 src/logs/
 security-fixs/
 SECURITY_AUDIT.md

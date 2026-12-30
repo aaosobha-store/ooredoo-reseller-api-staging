@@ -143,7 +143,7 @@ app.use('/api/finances/pool/convert/ussd', ussdLimiter);
 app.get('/health', async (req, res) => {
   try {
     const dbTime = await healthCheck();
-    res.status(200).json({ status: 'ok', databaseTime: dbTime });
+    res.status(200).json({ status: 'ok', databaseTime: dbTime, revision: process.env.RENDER_GIT_COMMIT || null });
   } catch (err) {
     res.status(500).json({ status: 'error', message: 'Database connection failed' });
   }
