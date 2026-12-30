@@ -8,6 +8,11 @@ module.exports = async function migrate(pg, url) {
   if (process.env.RENDER_SERVICE_NAME !== 'ooredoo-staging-rehearsal' || url.pathname !== '/ooredoo_staging_db') {
     throw new Error('Unexpected staging migration target');
   }
+  const {rows:[current]}=await pg.query('SELECT name FROM pgmigrations ORDER BY id DESC LIMIT 1');
+  if(current.name==='1000000000020_payroll_defaults') {
+    console.log(JSON.stringify({check:'staging-migrations',status:'already-applied',version:current.name}));
+    return;
+  }
   const env = {...process.env, PGHOST:url.hostname, PGPORT:url.port || '5432',
     PGUSER:decodeURIComponent(url.username), PGPASSWORD:decodeURIComponent(url.password),
     PGDATABASE:'ooredoo_staging_db'};
