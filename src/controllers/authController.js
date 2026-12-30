@@ -64,26 +64,19 @@ const readCookie = (req, name) => {
   return null;
 };
 
-const refreshCookieOptions = (req, expiresAt = null) => {
-  const isHttps =
-    env.IS_PROD ||
-    req.secure === true ||
-      req.protocol === 'https';
-  return {
-    httpOnly: true,
-    secure:   isHttps,
-    sameSite: isHttps ? env.REFRESH_COOKIE_SAME_SITE : 'lax',
-    path:     '/api/auth',
-    ...(expiresAt ? { expires: expiresAt } : {}),
-  };
-};
+const buildRefreshCookieOptions = require('../utils/refreshCookieOptions');
+const refreshCookieOptions = (req, expiresAt = null) => buildRefreshCookieOptions(req, env, expiresAt);
 
 const setRefreshCookie = (req, res, rawToken, expiresAt) => {
-  res.cookie(REFRESH_COOKIE_NAME, rawToken, refreshCookieOptions(req, expiresAt));
+  const options = refreshCookieOptions(req, expiresAt);
+  if (options.partitioned) res.clearCookie(REFRESH_COOKIE_NAME, { ...refreshCookieOptions(req), partitioned: false });
+  res.cookie(REFRESH_COOKIE_NAME, rawToken, options);
 };
 
 const clearRefreshCookie = (req, res) => {
-  res.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions(req));
+  const options = refreshCookieOptions(req);
+  if (options.partitioned) res.clearCookie(REFRESH_COOKIE_NAME, { ...options, partitioned: false });
+  res.clearCookie(REFRESH_COOKIE_NAME, options);
 };
 
 const shapeUser = (u) => ({

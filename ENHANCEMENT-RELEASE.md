@@ -15,6 +15,8 @@ This change targets `render-staging-plan` and the matching client staging `main`
 
 Access tokens now stay only in memory, refreshed through the HttpOnly cookie. Shared-terminal operator-version checks and logout revocation are retained.
 
+HTTPS cross-site refresh cookies (`SameSite=None`) use `Partitioned` so modern browsers can retain the session under the frontend's top-level site without enabling third-party tracking cookies. Login/refresh clears the legacy unpartitioned cookie; logout clears both variants. Same-site strict/lax settings and local HTTP development keep their existing policy.
+
 The client emits a blocking `Content-Security-Policy` in `dist/_headers`; configure equivalent headers when using a host that does not read this file. Build with the approved API origin. Checkout, receipt printing and direct Head Office navigation were tested in Chrome with these headers and synthetic APIs.
 
 The server supports `REFRESH_COOKIE_SAME_SITE=none|lax|strict`. It retains `none` for existing cross-site deployments. After the client/API share the same site, set `strict` (or `lax` where a required navigation flow needs it) and verify login/MFA/refresh/logout before release. Do not set this blindly on separate hosting domains. Proxy HTTPS detection uses Express's configured trust setting; Render already specifies one proxy hop. Confirm that value against the actual proxy chain; never use an unrestricted proxy trust setting.
