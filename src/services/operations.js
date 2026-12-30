@@ -33,10 +33,16 @@ async function claim(client, req, kind) {
   const key = req.get('Idempotency-Key');
   if (!key) throw AppError.badRequest('Checkout requires an operation ID. Update this terminal and retry.', 'OPERATION_KEY_REQUIRED');
   const ids = identity(req.user, key);
-  const fingerprint = createHash('sha256').update(JSON.stringify(req.body)).digest('hex');
+  if (kind === 'ussd' && req.operationSessionId) {
+    const { rows } = await client.query("SELECT id FROM cashier_sessions WHERE id=$1 AND cashier_id=$2 AND store_id=$3 AND status='open' FOR UPDATE",
+      [req.operationSessionId, req.user.id, req.user.storeId]);
+    if (!rows.length) throw AppError.conflict('The shift is closed.', 'SESSION_CLOSED');
+  }
+  const payload = ['batch', 'ussd'].includes(kind) ? req.body : { path: req.originalUrl.split('?')[0], body: req.body };
+  const fingerprint = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   const inserted = await client.query(
-    `INSERT INTO pos_operations(cashier_id, operation_id, kind, fingerprint, store_id)
-     VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [...ids, kind, fingerprint, req.user.storeId]);
+    `INSERT INTO pos_operations(cashier_id, operation_id, kind, fingerprint, store_id, session_id)
+     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [...ids, kind, fingerprint, req.user.storeId, req.operationSessionId || null]);
   if (inserted.rowCount) return { ids };
   const row = await lookup(client, ids, req.user.storeId);
   if (row.kind !== kind || row.fingerprint !== fingerprint) {
@@ -57,4 +63,12 @@ async function status(req, res) {
   res.set('Cache-Control', 'no-store').json({ kind: row.kind, result: result(row) });
 }
 
-module.exports = { claim, finish, status };
+async function transact(req, kind, work) {
+  return db.withTransaction(async client => {
+    const operation = await claim(client, req, kind);
+    if (operation.replay !== undefined) return operation.replay;
+    return finish(client, operation, await work(client));
+  });
+}
+
+module.exports = { claim, finish, status, transact };

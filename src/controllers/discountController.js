@@ -20,7 +20,7 @@ const requestDiscount = asyncHandler(async (req, res) => {
     sendCreated(res, requestData, 'Discount requested');
 });
 
-const getPendingRequests = asyncHandler(async (req, res) => {
+const pendingRequests = () => {
     // Auto-cleanup stale requests older than 30 minutes
     const expirationTime = Date.now() - (30 * 60 * 1000); 
     const pending = [];
@@ -32,8 +32,9 @@ const getPendingRequests = asyncHandler(async (req, res) => {
             pending.push(data);
         }
     }
-    sendSuccess(res, pending);
-});
+    return pending;
+};
+const getPendingRequests = asyncHandler(async (req, res) => sendSuccess(res, pendingRequests()));
 
 const getRequestStatus = asyncHandler(async (req, res) => {
     const data = requestsStore.get(req.params.id);
@@ -53,4 +54,4 @@ const resolveRequest = asyncHandler(async (req, res) => {
     sendSuccess(res, data);
 });
 
-module.exports = { requestDiscount, getPendingRequests, getRequestStatus, resolveRequest };
+module.exports = { pendingRequests, requestDiscount, getPendingRequests, getRequestStatus, resolveRequest };

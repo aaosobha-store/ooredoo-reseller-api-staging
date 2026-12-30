@@ -78,12 +78,13 @@ app.use((req, _res, next) => {
 
 // ─── Rate Limiting ───────────────────────────────────────────────────────────
 const globalLimiter = rateLimit({
+  keyGenerator: require('./utils/rateLimitKey').rateLimitKey,
   windowMs: env.RATE_LIMIT_WINDOW_MS,
   max: env.RATE_LIMIT_MAX,
   message: {
     success: false,
     code: 'RATE_LIMITED',
-    message: 'Too many requests from this IP, please try again later.',
+    message: 'Too many requests. Please try again later.',
   },
   standardHeaders: true,
   legacyHeaders: false,

@@ -4,28 +4,11 @@ const db       = require('../config/db');
 const AppError = require('../utils/AppError');
 const { asyncHandler, sendSuccess, sendCreated } = require('../utils/asyncHandler');
 const { audit }  = require('../utils/audit');
-const { parseId, parseDate } = require('../utils/validators');
+const { parseId, parseDate, validateAmount } = require('../utils/validators');
 const { getLiveSessionTotals, closeSessionTx } = require('../utils/registerLedger');
-
-let sessionShiftSchemaReady = false;
-const ensureSessionShiftSchema = async (client = db) => {
-  if (sessionShiftSchemaReady) return;
-  try {
-    await client.query(`
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS shift_mode VARCHAR(20) NOT NULL DEFAULT 'regular';
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS covered_cashier_id INT REFERENCES users(id) ON DELETE SET NULL;
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS shift_start_override VARCHAR(5);
-      ALTER TABLE cashier_sessions DROP CONSTRAINT IF EXISTS one_session_per_cashier_per_day;
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_cashier_sessions_one_open
-        ON cashier_sessions (cashier_id) WHERE (status = 'open'::public.session_status);
-    `);
-    sessionShiftSchemaReady = true;
-  } catch (_) {}
-};
 
 const resolveSession = async (sessionId, req, client) => {
   const db_ = client || db;
-  await ensureSessionShiftSchema(db_);
   const { rows } = await db_.query(
     `SELECT cs.*, u.role AS cashier_role, cu.full_name AS covered_cashier_name
      FROM cashier_sessions cs
@@ -47,7 +30,6 @@ const resolveSession = async (sessionId, req, client) => {
 };
 
 const openSession = asyncHandler(async (req, res) => {
-  await ensureSessionShiftSchema(db);
 
   const cashierId = req.user.role === 'admin'
     ? parseInt(req.body.cashier_id, 10)
@@ -153,7 +135,6 @@ const openSession = asyncHandler(async (req, res) => {
 });
 
 const listSessions = asyncHandler(async (req, res) => {
-  await ensureSessionShiftSchema(db);
 
   // Return fellow active cashiers and their shift schedules for the POS shift cover/swap selector
   if (req.query.peers === '1') {
@@ -262,7 +243,7 @@ const closeSession = asyncHandler(async (req, res) => {
   await resolveSession(id, req);
 
   const manualCash = req.body.closing_cash !== undefined && req.body.closing_cash !== null && req.body.closing_cash !== ''
-    ? parseFloat(req.body.closing_cash)
+    ? validateAmount(req.body.closing_cash, { fieldName: 'closing_cash' })
     : null;
 
   // Close the session AND put its money into the register ledger atomically using the exact same formula.

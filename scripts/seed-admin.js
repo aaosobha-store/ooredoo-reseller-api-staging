@@ -11,6 +11,7 @@
 
 const bcrypt = require('bcryptjs');
 const { Pool } = require('pg');
+const { adminPassword } = require('./database-safety');
 
 // Load env manually (same logic as src/config/env.js)
 try {
@@ -26,7 +27,7 @@ try {
 } catch { /* .env optional */ }
 
 const ADMIN_USERNAME  = process.env.ADMIN_USERNAME  || 'admin';
-const ADMIN_PASSWORD  = process.env.ADMIN_PASSWORD  || 'admin123';
+const ADMIN_PASSWORD  = adminPassword();
 const ADMIN_FULL_NAME = process.env.ADMIN_FULL_NAME || 'System Administrator';
 const BCRYPT_ROUNDS   = parseInt(process.env.BCRYPT_ROUNDS || '12', 10);
 

@@ -1,3 +1,4 @@
+const operations = require('../services/operations');
 'use strict';
 
 const db = require('../config/db');
@@ -10,9 +11,9 @@ const { sessionLiveTakings, rebuildSessionCollection } = require('../utils/regis
 const num = (v) => parseFloat(v) || 0;
 
 /** The cashier's open session id, or NO_OPEN_SESSION. */
-const requireOpenSession = async (cashierId) => {
-  const { rows } = await db.query(
-    `SELECT id FROM cashier_sessions WHERE cashier_id = $1 AND status = 'open' LIMIT 1`,
+const requireOpenSession = async (cashierId, client) => {
+  const { rows } = await client.query(
+    `SELECT id FROM cashier_sessions WHERE cashier_id = $1 AND status = 'open' LIMIT 1 FOR UPDATE`,
     [cashierId]
   );
   if (!rows[0]) {
@@ -31,10 +32,11 @@ const createCardPayment = asyncHandler(async (req, res) => {
     ? parseString(req.body.note, 'note', 500)
     : null;
 
-  const sessionId = await requireOpenSession(req.user.id);
+  const result = await operations.transact(req, 'card-payment', async client => {
+  const sessionId = await requireOpenSession(req.user.id, client);
 
   // Card payments can never be higher than what the session sold.
-  const live = await sessionLiveTakings(db, sessionId);
+  const live = await sessionLiveTakings(client, sessionId);
   if (live.card + amount > live.sales + 0.001) {
     throw AppError.badRequest(
       'Card payments cannot exceed the total sales of this session.',
@@ -42,19 +44,22 @@ const createCardPayment = asyncHandler(async (req, res) => {
     );
   }
 
-  const { rows } = await db.query(
+  const { rows } = await client.query(
     `INSERT INTO session_card_payments (session_id, amount, note, created_by)
      VALUES ($1, $2, $3, $4)
      RETURNING id, session_id, amount, note, is_voided, entered_at`,
     [sessionId, amount, note, req.user.id]
   );
 
-  audit({
-    userId: req.user.id, action: 'INSERT', table: 'session_card_payments', recordId: rows[0].id,
-    newValues: { session_id: sessionId, amount, note }, description: 'Card payment recorded', ip: req.clientIp,
+  return { ...rows[0], amount: num(rows[0].amount) };
   });
 
-  sendCreated(res, { ...rows[0], amount: num(rows[0].amount) }, 'Card payment recorded.');
+  audit({
+    userId: req.user.id, action: 'INSERT', table: 'session_card_payments', recordId: result.id,
+    newValues: { session_id: result.session_id, amount, note }, description: 'Card payment recorded', ip: req.clientIp,
+  });
+
+  sendCreated(res, result, 'Card payment recorded.');
 });
 
 // GET /api/card-payments/me  → card payments of the cashier's open session + total

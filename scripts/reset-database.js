@@ -5,13 +5,14 @@
  *   - the two stores (AAO Sobha, Kiosque Ain Meraine)
  *   - the four product categories
  *   - the six offer categories
- *   - one admin user (admin / admin@123)
+ *   - one admin user (admin / ADMIN_PASSWORD)
  *
  * Run with: node scripts/reset-database.js
  */
 
 const bcrypt = require('bcryptjs');
 const { Pool } = require('pg');
+const { assertDisposableDatabase, adminPassword } = require('./database-safety');
 
 try {
   require('fs').readFileSync('.env', 'utf8')
@@ -22,6 +23,8 @@ try {
     });
 } catch {}
 
+assertDisposableDatabase();
+
 const pool = new Pool({
   host:     process.env.DB_HOST,
   port:     parseInt(process.env.DB_PORT || '5432', 10),
@@ -31,7 +34,7 @@ const pool = new Pool({
 });
 
 const ADMIN_USERNAME  = 'admin';
-const ADMIN_PASSWORD  = 'admin@123';
+const ADMIN_PASSWORD  = adminPassword();
 const ADMIN_FULL_NAME = 'System Administrator';
 const BCRYPT_ROUNDS   = parseInt(process.env.BCRYPT_ROUNDS || '12', 10);
 
@@ -131,7 +134,7 @@ async function run() {
     await client.query('COMMIT');
 
     console.log('\n✓ Database reset complete.');
-    console.log(`  Admin login → username: ${ADMIN_USERNAME}  password: ${ADMIN_PASSWORD}`);
+    console.log('Admin account created; password is not logged.');
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;

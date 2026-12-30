@@ -8,7 +8,6 @@ RUN npm ci --omit=dev
 COPY src/ ./src/
 COPY migrations/ ./migrations/
 COPY database/ ./database/
-COPY scripts/ ./scripts/
 
 USER node
 EXPOSE 3001

@@ -1,3 +1,4 @@
+const operations = require('../services/operations');
 'use strict';
 
 const db = require('../config/db');
@@ -111,7 +112,7 @@ const createAdvance = asyncHandler(async (req, res) => {
   const note   = parseNote(req.body.note);
   const { month } = resolveMonth();
 
-  const result = await db.withTransaction(async (client) => {
+  const result = await operations.transact(req, 'advance', async (client) => {
     const session = await requireOpenSession(req.user.id, client);
 
     // Ensure the store's register + current open session has enough physical cash to cover the advance
@@ -171,7 +172,7 @@ const createRepayment = asyncHandler(async (req, res) => {
   const note      = parseNote(req.body.note);
   const { month } = resolveMonth(req.body.month);
 
-  const { row, balance_after } = await db.withTransaction(async (client) => {
+  const { row, balance_after } = await operations.transact(req, 'advance-repayment', async (client) => {
     const { rows: userRows } = await client.query(
       `SELECT id, role, is_active FROM users WHERE id = $1`,
       [cashierId]
@@ -483,254 +484,6 @@ const normalizeDaysOff = (raw) => {
   return valid.join(',');
 };
 
-let payrollSchemaInitialized = false;
-
-/**
- * Automatically ensures the new commission & work-schedule columns exist on `users`
- * and seeds the default commission rates into `payroll_settings` without requiring
- * manual migration execution.
- */
-const ensurePayrollSchema = async (client = db) => {
-  if (payrollSchemaInitialized) return;
-  // 1. Ensure users columns
-  try {
-    await client.query(`
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS new_client_commission_enabled BOOLEAN NOT NULL DEFAULT TRUE;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_storm_bonus_enabled BOOLEAN NOT NULL DEFAULT TRUE;
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS work_start_time VARCHAR(5) DEFAULT '08:00';
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS work_end_time VARCHAR(5) DEFAULT '15:00';
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS days_off VARCHAR(32) NOT NULL DEFAULT '';
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS schedule_effective_from DATE DEFAULT date_trunc('month', (NOW() AT TIME ZONE 'Africa/Algiers'))::date;
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS shift_mode VARCHAR(20) NOT NULL DEFAULT 'regular';
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS covered_cashier_id INT REFERENCES users(id) ON DELETE SET NULL;
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS shift_start_override VARCHAR(5);
-      ALTER TABLE cashier_sessions DROP CONSTRAINT IF EXISTS one_session_per_cashier_per_day;
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_cashier_sessions_one_open
-        ON cashier_sessions (cashier_id) WHERE (status = 'open'::public.session_status);
-      ALTER TABLE salary_adjustments DROP CONSTRAINT IF EXISTS salary_adjustments_amount_check;
-      ALTER TABLE salary_adjustments ADD CONSTRAINT salary_adjustments_amount_check CHECK (amount >= 0);
-      ALTER TABLE salary_adjustments DROP CONSTRAINT IF EXISTS salary_adjustments_kind_check;
-      ALTER TABLE salary_adjustments ADD CONSTRAINT salary_adjustments_kind_check
-        CHECK (kind::text = ANY (ARRAY['absence', 'bonus', 'penalty', 'day_off']));
-      ALTER TABLE users ALTER COLUMN app_commission_enabled SET DEFAULT TRUE;
-      ALTER TABLE users ALTER COLUMN hours_bonus_enabled SET DEFAULT TRUE;
-      UPDATE users SET app_commission_enabled = TRUE WHERE role = 'cashier' AND app_commission_enabled IS NULL;
-      UPDATE users SET hours_bonus_enabled = TRUE WHERE role = 'cashier' AND hours_bonus_enabled IS NULL;
-      UPDATE users SET work_start_time = '08:00' WHERE role = 'cashier' AND (work_start_time IS NULL OR work_start_time = '');
-      UPDATE users SET work_end_time = '15:00' WHERE role = 'cashier' AND (work_end_time IS NULL OR work_end_time = '');
-      UPDATE users SET days_off = '' WHERE days_off IS NULL;
-      UPDATE users SET schedule_effective_from = date_trunc('month', (NOW() AT TIME ZONE 'Africa/Algiers'))::date WHERE schedule_effective_from IS NULL;
-    `);
-  } catch (_) {}
-
-  // 2. Ensure payroll_settings_history table exists
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS payroll_settings_history (
-        id SERIAL PRIMARY KEY,
-        effective_from DATE NOT NULL,
-        sim_commission NUMERIC(12,2) NOT NULL DEFAULT 50,
-        app_install_commission NUMERIC(12,2) NOT NULL DEFAULT 25,
-        new_client_commission NUMERIC(12,2) NOT NULL DEFAULT 25,
-        daily_storm_threshold NUMERIC(12,2) NOT NULL DEFAULT 25000,
-        daily_storm_bonus NUMERIC(12,2) NOT NULL DEFAULT 100,
-        punctuality_daily_bonus NUMERIC(12,2) NOT NULL DEFAULT 35,
-        punctuality_grace_minutes NUMERIC(12,2) NOT NULL DEFAULT 15,
-        looks_bonus NUMERIC(12,2) NOT NULL DEFAULT 0,
-        top_storm_bonus NUMERIC(12,2) NOT NULL DEFAULT 1000,
-        absence_day_penalty NUMERIC(12,2) NOT NULL DEFAULT 0,
-        insurance_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
-        created_by INT,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_payroll_settings_history_eff
-        ON payroll_settings_history (effective_from DESC, id DESC);
-      CREATE TABLE IF NOT EXISTS cashier_product_requests (
-        id SERIAL PRIMARY KEY,
-        cashier_id INT NOT NULL REFERENCES users(id),
-        store_id INT REFERENCES stores(id),
-        session_id INT REFERENCES cashier_sessions(id),
-        product_type VARCHAR(30) NOT NULL DEFAULT 'product',
-        product_id INT,
-        offer_id INT,
-        product_name VARCHAR(200) NOT NULL,
-        quantity INT NOT NULL DEFAULT 1,
-        customer_name VARCHAR(150),
-        customer_phone VARCHAR(30),
-        urgency VARCHAR(20) NOT NULL DEFAULT 'normal',
-        note VARCHAR(500),
-        status VARCHAR(20) NOT NULL DEFAULT 'pending',
-        admin_note VARCHAR(500),
-        resolved_by INT REFERENCES users(id),
-        resolved_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_cashier_product_requests_status
-        ON cashier_product_requests (status, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_cashier_product_requests_cashier
-        ON cashier_product_requests (cashier_id, created_at DESC);
-    `);
-  } catch (_) {}
-
-  // 3. Drop any restrictive CHECK constraint on payroll_settings.key so all new keys can be saved
-  try {
-    await client.query(`
-      DO $$
-      DECLARE r RECORD;
-      BEGIN
-        FOR r IN (
-          SELECT conname
-            FROM pg_constraint
-           WHERE conrelid = 'payroll_settings'::regclass
-             AND contype = 'c'
-        ) LOOP
-          EXECUTE 'ALTER TABLE payroll_settings DROP CONSTRAINT IF EXISTS ' || quote_ident(r.conname);
-        END LOOP;
-      END $$;
-    `);
-  } catch (_) {}
-
-  // 4. Seed payroll_settings keys
-  try {
-    for (const [k, v] of Object.entries(PAYROLL_SETTING_DEFAULTS)) {
-      await client.query(
-        `INSERT INTO payroll_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
-        [k, v]
-      );
-    }
-    await client.query(
-      `UPDATE payroll_settings SET value = 25 WHERE key = 'app_install_commission' AND value::numeric = 0`
-    );
-    await client.query(
-      `UPDATE payroll_settings SET value = 0 WHERE key = 'hours_bonus' AND value::numeric <> 0`
-    );
-  } catch (_) {}
-
-  // 5. Seed payroll_settings_history if empty
-  try {
-    const { rows: histCheck } = await client.query(`SELECT COUNT(*)::int AS cnt FROM payroll_settings_history`);
-    if ((histCheck[0]?.cnt || 0) === 0) {
-      await client.query(`
-        INSERT INTO payroll_settings_history (
-          effective_from,
-          sim_commission, app_install_commission, new_client_commission,
-          daily_storm_threshold, daily_storm_bonus,
-          punctuality_daily_bonus, punctuality_grace_minutes,
-          looks_bonus, top_storm_bonus, absence_day_penalty, insurance_amount
-        ) VALUES (
-          '2000-01-01'::date,
-          0, 0, 0,
-          25000, 0,
-          0, 15,
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'looks_bonus'), 0),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'top_storm_bonus'), 1000),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'absence_day_penalty'), 0),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'insurance_amount'), 0)
-        ), (
-          date_trunc('month', (NOW() AT TIME ZONE 'Africa/Algiers'))::date,
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'sim_commission'), 50),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'app_install_commission'), 25),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'new_client_commission'), 25),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'daily_storm_threshold'), 25000),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'daily_storm_bonus'), 100),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'punctuality_daily_bonus'), 35),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'punctuality_grace_minutes'), 15),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'looks_bonus'), 0),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'top_storm_bonus'), 1000),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'absence_day_penalty'), 0),
-          COALESCE((SELECT value::numeric FROM payroll_settings WHERE key = 'insurance_amount'), 0)
-        )
-      `);
-    }
-    try {
-      await client.query(`
-        CREATE OR REPLACE VIEW public.v_session_live_totals AS
-        SELECT cs.id AS session_id,
-           cs.cashier_id,
-           u.full_name AS cashier_name,
-           cs.store_id,
-           s.name AS store_name,
-           cs.session_date,
-           cs.opening_cash,
-           COALESCE(sim.sim_units_sold, (0)::bigint) AS sim_units_sold,
-           COALESCE(sim.sim_total_real_price, (0)::numeric) AS sim_total_real_price,
-           COALESCE(sim.sim_total_selling_price, (0)::numeric) AS sim_total_selling_price,
-           COALESCE(sim.sim_total_points, (0)::bigint) AS sim_total_points,
-           COALESCE(sim.sim_total_commission, (0)::numeric) AS sim_total_commission,
-           COALESCE(sim.sim_total_profit, (0)::numeric) AS sim_total_profit,
-           COALESCE(storm.storm_total, (0)::numeric) AS storm_total,
-           COALESCE(acc.accessories_total, (0)::numeric) AS accessories_total,
-           COALESCE(acc.accessories_total_real_price, (0)::numeric) AS accessories_total_real_price,
-           COALESCE(acc.accessories_total_commission, (0)::numeric) AS accessories_total_commission,
-           COALESCE(acc.accessories_total_profit, (0)::numeric) AS accessories_total_profit,
-           COALESCE(debt.debt_total, (0)::numeric) AS debt_total,
-           COALESCE(exp.expense_total, (0)::numeric) AS expense_total,
-           COALESCE(adv.advance_total, (0)::numeric) AS advance_total,
-           (COALESCE(sim.sim_total_commission, (0)::numeric) + COALESCE(acc.accessories_total_commission, (0)::numeric)) AS total_cashier_benefit,
-           ((COALESCE(sim.loyalty_points_redeemed, (0)::numeric) + COALESCE(storm.loyalty_points_redeemed, (0)::numeric)) + COALESCE(acc.loyalty_points_redeemed, (0)::numeric)) AS loyalty_points_redeemed,
-           ((COALESCE(sim.loyalty_driven_revenue, (0)::numeric) + COALESCE(storm.loyalty_driven_revenue, (0)::numeric)) + COALESCE(acc.loyalty_driven_revenue, (0)::numeric)) AS loyalty_driven_revenue,
-           ((((cs.opening_cash + COALESCE(sim.sim_total_selling_price, (0)::numeric)) + COALESCE(storm.storm_total, (0)::numeric)) + COALESCE(acc.accessories_total, (0)::numeric)) - (((((((COALESCE(sim.loyalty_points_redeemed, (0)::numeric) + COALESCE(storm.loyalty_points_redeemed, (0)::numeric)) + COALESCE(acc.loyalty_points_redeemed, (0)::numeric)) * COALESCE(( SELECT loyalty_settings.value
-                  FROM public.loyalty_settings
-                 WHERE ((loyalty_settings.key)::text = 'point_to_dzd_value'::text)
-                LIMIT 1), (1)::numeric)) + COALESCE(debt.debt_total, (0)::numeric)) + COALESCE(exp.expense_total, (0)::numeric)) + COALESCE(adv.advance_total, (0)::numeric)) + COALESCE(card.card_total, (0)::numeric))) AS expected_register_cash,
-           COALESCE(card.card_total, (0)::numeric) AS card_total
-          FROM (((((((((public.cashier_sessions cs
-            JOIN public.users u ON ((u.id = cs.cashier_id)))
-            JOIN public.stores s ON ((s.id = cs.store_id)))
-            LEFT JOIN ( SELECT session_sim_sales.session_id,
-                   count(session_sim_sales.id) AS sim_units_sold,
-                   sum(session_sim_sales.real_price_snapshot) AS sim_total_real_price,
-                   sum(session_sim_sales.selling_price_snapshot) AS sim_total_selling_price,
-                   sum(session_sim_sales.commission_points_snapshot) AS sim_total_points,
-                   sum(session_sim_sales.commission_snapshot) AS sim_total_commission,
-                   sum((((session_sim_sales.commission_points_snapshot)::numeric + session_sim_sales.selling_price_snapshot) - session_sim_sales.real_price_snapshot)) AS sim_total_profit,
-                   sum(session_sim_sales.loyalty_redeemed_snapshot) AS loyalty_points_redeemed,
-                   sum(session_sim_sales.selling_price_snapshot) FILTER (WHERE (session_sim_sales.customer_id IS NOT NULL)) AS loyalty_driven_revenue
-                  FROM public.session_sim_sales
-                 WHERE (session_sim_sales.is_voided = false)
-                 GROUP BY session_sim_sales.session_id) sim ON ((sim.session_id = cs.id)))
-            LEFT JOIN ( SELECT session_storm_entries.session_id,
-                   sum(session_storm_entries.amount) AS storm_total,
-                   sum(session_storm_entries.loyalty_redeemed_snapshot) AS loyalty_points_redeemed,
-                   sum(session_storm_entries.amount) FILTER (WHERE (session_storm_entries.customer_id IS NOT NULL)) AS loyalty_driven_revenue
-                  FROM public.session_storm_entries
-                 WHERE (session_storm_entries.is_voided = false)
-                 GROUP BY session_storm_entries.session_id) storm ON ((storm.session_id = cs.id)))
-            LEFT JOIN ( SELECT session_accessory_sales.session_id,
-                   sum(session_accessory_sales.price_snapshot) AS accessories_total,
-                   sum(session_accessory_sales.real_price_snapshot) AS accessories_total_real_price,
-                   sum(session_accessory_sales.commission_snapshot) AS accessories_total_commission,
-                   sum((session_accessory_sales.price_snapshot - session_accessory_sales.real_price_snapshot)) AS accessories_total_profit,
-                   sum(session_accessory_sales.loyalty_redeemed_snapshot) AS loyalty_points_redeemed,
-                   sum(session_accessory_sales.price_snapshot) FILTER (WHERE (session_accessory_sales.customer_id IS NOT NULL)) AS loyalty_driven_revenue
-                  FROM public.session_accessory_sales
-                 WHERE ((session_accessory_sales.is_voided = false) AND (session_accessory_sales.returned_at IS NULL))
-                 GROUP BY session_accessory_sales.session_id) acc ON ((acc.session_id = cs.id)))
-            LEFT JOIN ( SELECT session_debts.session_id,
-                   sum(session_debts.amount) AS debt_total
-                  FROM public.session_debts
-                 WHERE (session_debts.is_voided = false)
-                 GROUP BY session_debts.session_id) debt ON ((debt.session_id = cs.id)))
-            LEFT JOIN ( SELECT register_expenses.session_id,
-                   sum(register_expenses.amount) AS expense_total
-                  FROM public.register_expenses
-                 WHERE (register_expenses.is_voided = false)
-                 GROUP BY register_expenses.session_id) exp ON ((exp.session_id = cs.id)))
-            LEFT JOIN ( SELECT cashier_advances.session_id,
-                   sum(cashier_advances.amount) AS advance_total
-                  FROM public.cashier_advances
-                 WHERE ((cashier_advances.is_voided = false) AND ((cashier_advances.direction)::text = 'advance'::text))
-                 GROUP BY cashier_advances.session_id) adv ON ((adv.session_id = cs.id)))
-            LEFT JOIN ( SELECT session_card_payments.session_id,
-                   sum(session_card_payments.amount) AS card_total
-                  FROM public.session_card_payments
-                 WHERE (session_card_payments.is_voided = false)
-                 GROUP BY session_card_payments.session_id) card ON ((card.session_id = cs.id)));
-      `);
-    } catch (_) {}
-    payrollSchemaInitialized = true;
-  } catch (_) {}
-};
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -1267,7 +1020,6 @@ const shapeStaffPayroll = (r) => ({
 });
 
 const readPayrollSettings = async (client = db, monthOrDate = null) => {
-  await ensurePayrollSchema(client);
   let targetDate = null;
   if (monthOrDate) {
     const s = String(monthOrDate).trim();
@@ -1404,7 +1156,6 @@ const loadAdjustments = async (month, cashierId = null, client = db) => {
 
 // GET /api/advances/salary?month=YYYY-MM  (admin)
 const getPayroll = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const { month, from, to } = resolveMonth(req.query.month);
   const [{ rows: cashierRows }, { rows: staffRows }, settings, payments, adjustments] = await Promise.all([
     db.query(`${PAYROLL_SQL} ORDER BY u.full_name ASC`, [from, to]),
@@ -1440,7 +1191,6 @@ const getMyPayroll = asyncHandler(async (req, res) => {
   if (req.user.role !== 'cashier') {
     throw AppError.forbidden('Only cashiers can view their own salary.', 'INSUFFICIENT_ROLE');
   }
-  await ensurePayrollSchema(db);
   const { month, from, to } = resolveMonth(req.query.month);
   const [{ rows }, payments, adjustments, settings] = await Promise.all([
     db.query(`${PAYROLL_SQL} AND u.id = $3`, [from, to, req.user.id]),
@@ -1466,8 +1216,6 @@ const createSalaryAdjustment = asyncHandler(async (req, res) => {
   if (month > resolveMonth().month) {
     throw AppError.badRequest('Cannot record salary adjustments for a future month.', 'VALIDATION_ERROR');
   }
-
-  await ensurePayrollSchema(db);
   let kind = req.body.kind;
   if (!['absence', 'bonus', 'penalty', 'day_off'].includes(kind)) {
     throw AppError.badRequest('"kind" must be "absence", "bonus", "penalty", or "day_off".', 'VALIDATION_ERROR');
@@ -1608,7 +1356,6 @@ const setBaseSalary = asyncHandler(async (req, res) => {
 // PUT /api/advances/salary/schedule  (admin)
 // Updates a cashier's clock-in time (HH:MM) and weekly days off (0..6) for the daily 35 DA punctuality bonus.
 const setWorkSchedule = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const cashierId = parsePositiveInt(req.body.cashier_id, 'cashier_id');
   const startRaw = String(req.body.work_start_time || '').trim();
   const endRaw = req.body.work_end_time ? String(req.body.work_end_time).trim() : '15:00';
@@ -1646,7 +1393,6 @@ const setWorkSchedule = asyncHandler(async (req, res) => {
 
 // PATCH /api/advances/salary/app-commission  (admin)
 const setAppCommissionEnabled = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const cashierId = parsePositiveInt(req.body.cashier_id, 'cashier_id');
   if (typeof req.body.enabled !== 'boolean') {
     throw AppError.badRequest('"enabled" must be true or false.', 'VALIDATION_ERROR');
@@ -1678,7 +1424,6 @@ const BONUS_FLAG_COLUMNS = {
 };
 
 const setBonusFlag = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const column = BONUS_FLAG_COLUMNS[req.body.flag];
   if (!column) {
     throw AppError.badRequest('"flag" must be "looks", "hours", "insurance", "new_client", or "daily_storm".', 'VALIDATION_ERROR');
@@ -1731,7 +1476,6 @@ const getPayrollSettings = asyncHandler(async (req, res) => {
 
 // PUT /api/advances/settings  (admin)
 const updatePayrollSettings = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const changes = {};
   for (const key of Object.keys(PAYROLL_SETTING_DEFAULTS)) {
     if (req.body[key] !== undefined) {
@@ -1849,7 +1593,7 @@ const createSalaryPayment = asyncHandler(async (req, res) => {
   const fromRegister = req.body.pay_from_register !== false;
   const note         = parseNote(req.body.note);
 
-  const result = await db.withTransaction(async (client) => {
+  const result = await operations.transact(req, 'salary-payment', async (client) => {
     let person;
     if (cashierId) {
       const { rows } = await client.query(
@@ -1885,8 +1629,6 @@ const createSalaryPayment = asyncHandler(async (req, res) => {
       }
       await lockStore(client, storeId);
     }
-
-    await ensurePayrollSchema(client);
     let payroll;
     if (cashierId) {
       const { rows } = await client.query(`${PAYROLL_SQL} AND u.id = $3`, [from, to, cashierId]);
@@ -2140,24 +1882,28 @@ const createStaffAdvance = asyncHandler(async (req, res) => {
     throw AppError.badRequest('You cannot record an advance for a future month.', 'VALIDATION_ERROR');
   }
 
-  const { rows: sRows } = await db.query(
+  const result = await operations.transact(req, 'advance', async client => {
+  const { rows: sRows } = await client.query(
     `SELECT id FROM staff_members WHERE id = $1 AND is_active = TRUE`, [staffId]
   );
   if (!sRows[0]) throw AppError.notFound('Staff member not found.', 'STAFF_NOT_FOUND');
 
-  const { rows } = await db.query(
+  const { rows } = await client.query(
     `INSERT INTO cashier_advances (cashier_id, staff_id, session_id, direction, amount, note, created_by, month)
      VALUES (NULL, $1, NULL, 'advance', $2, $3, $4, $5)
      RETURNING *`,
     [staffId, amount, note, req.user.id, month]
   );
 
+  return shapeRow(rows[0]);
+  });
+
   audit({
-    userId: req.user.id, action: 'INSERT', table: 'cashier_advances', recordId: rows[0].id,
+    userId: req.user.id, action: 'INSERT', table: 'cashier_advances', recordId: result.id,
     newValues: { staff_id: staffId, direction: 'advance', amount, note, month },
     description: 'staff_advance', ip: req.clientIp,
   });
-  sendCreated(res, shapeRow(rows[0]), 'Advance recorded.');
+  sendCreated(res, result, 'Advance recorded.');
 });
 
 const getStaffAdvances = asyncHandler(async (req, res) => {
@@ -2190,7 +1936,6 @@ const getStaffAdvances = asyncHandler(async (req, res) => {
 
 // POST /api/advances/product-requests  (cashier or admin)
 const createProductRequest = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const cashierId = req.user.role === 'admin' && req.body.cashier_id
     ? parsePositiveInt(req.body.cashier_id, 'cashier_id')
     : req.user.id;
@@ -2243,7 +1988,6 @@ const createProductRequest = asyncHandler(async (req, res) => {
 
 // GET /api/advances/product-requests  (cashier or admin)
 const listProductRequests = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const params = [];
   const where = [];
 
@@ -2281,7 +2025,6 @@ const listProductRequests = asyncHandler(async (req, res) => {
 
 // PUT /api/advances/product-requests/:id/resolve  (admin)
 const resolveProductRequest = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const id = parseId(req.params.id, 'id');
   const status = req.body && req.body.status;
   if (!['pending', 'approved', 'delivered', 'rejected'].includes(status)) {
@@ -2311,7 +2054,6 @@ const resolveProductRequest = asyncHandler(async (req, res) => {
 
 // GET /api/advances/cashier-360?month=YYYY-MM&cashier_id=...  (admin)
 const getCashier360 = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const { month, from, to } = resolveMonth(req.query.month);
 
   // 1. Load payroll rows for all active cashiers in the selected month + settings
@@ -2972,7 +2714,6 @@ module.exports = {
   setBaseSalary,
   setWorkSchedule,
   setAppCommissionEnabled,
-  ensurePayrollSchema,
   PAYROLL_SQL,
   STAFF_PAYROLL_SQL,
   shapePayroll,

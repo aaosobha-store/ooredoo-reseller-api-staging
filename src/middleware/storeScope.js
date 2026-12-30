@@ -5,6 +5,7 @@ const AppError = require('../utils/AppError');
 // Every newly enabled route needs an ownership or store-boundary review.
 const storeRoutes = {
   GET: [
+    /^\/api\/sales\/pending-recharges$/,
     /^\/api\/customers(?:\/(?:lookup|pop-reminders|[1-9]\d*(?:\/(?:visits|purchases|loyalty-ledger))?))?$/,
     /^\/api\/(?:offers|products)(?:\/(?:categories|[1-9]\d*))?$/,
     /^\/api\/products\/sku-lookup$/,

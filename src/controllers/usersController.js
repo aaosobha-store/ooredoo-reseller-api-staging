@@ -7,7 +7,6 @@ const AppError = require('../utils/AppError');
 const { asyncHandler, sendSuccess } = require('../utils/asyncHandler');
 const { audit } = require('../utils/audit');
 const { normalizePhone } = require('../utils/mfa');
-const { ensurePayrollSchema } = require('./advancesController');
 
 // Turn Postgres unique violations (23505) into a friendly 409
 const mapUniqueViolation = (err) => {
@@ -27,7 +26,6 @@ const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 // Admin: list all users. Cashier: only their own record.
 
 const listUsers = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const { limit, offset } = parsePagination(req.query);
 
   let sql, params;
@@ -68,7 +66,6 @@ const listUsers = asyncHandler(async (req, res) => {
 // ─── GET /api/users/:id ──────────────────────────────────────────────────────
 
 const getUser = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const id = parseId(req.params.id);
 
   // Cashiers can only view themselves
@@ -96,7 +93,6 @@ const getUser = asyncHandler(async (req, res) => {
 // ─── PATCH /api/users/:id  (admin only) ─────────────────────────────────────
 
 const updateUser = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema(db);
   const id = parseId(req.params.id);
 
   const { rows: existing } = await db.query(

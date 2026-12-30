@@ -37,3 +37,6 @@ gemini chat
 Thumbs.db
 .idea/
 *.swp
+
+# Provider activity can contain customer data or credentials.
+src/logs/

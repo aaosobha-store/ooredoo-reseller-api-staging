@@ -1,3 +1,4 @@
+const operations = require('../services/operations');
 'use strict';
 
 const db        = require('../config/db');
@@ -7,7 +8,7 @@ const {
   parseId, parsePagination, parseDateOnly,
   validateAmount, validateVoidReason,
 } = require('../utils/validators');
-const { lockStore, getRegisterCash } = require('../utils/registerLedger');
+const { lockStore, getRegisterCash, rebuildSessionCollection } = require('../utils/registerLedger');
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -164,7 +165,7 @@ const createExpense = asyncHandler(async (req, res) => {
   const category    = validateCategory(req.body.category);
 
   // Resolve role-specific context (store_id, session_id, expense_date).
-  const result = await db.withTransaction(async (client) => {
+  const result = await operations.transact(req, 'expense', async (client) => {
     let storeId;
     let sessionId;
     let expenseDate;
@@ -474,7 +475,7 @@ const voidExpense = asyncHandler(async (req, res) => {
     // 5. Give the money back to the register ledger.
     //    a) admin expense → void its linked "out" entry
     //    b) session expense whose session is already closed (its ledger row already
-    //       had the expense deducted) → add a linked "in" refund entry
+    //       had the expense deducted) → rebuild its collection entry
     //    c) session expense of a still-open session → nothing to do, the live total updates itself
     const { rows: outRows } = await client.query(
       `UPDATE register_ledger
@@ -485,20 +486,7 @@ const voidExpense = asyncHandler(async (req, res) => {
     );
 
     if (outRows.length === 0 && expense.session_id) {
-      const { rows: sessRows } = await client.query(
-        `SELECT 1 FROM register_ledger
-          WHERE session_id = $1 AND source = 'session' AND is_voided = FALSE`,
-        [expense.session_id]
-      );
-      if (sessRows[0]) {
-        await client.query(
-          `INSERT INTO register_ledger
-             (store_id, user_id, source, direction, entry_date, description,
-              total_amount, created_by, expense_id)
-           VALUES ($1, $2, 'manual', 'in', CURRENT_DATE, $3, $4, $2, $5)`,
-          [expense.store_id, req.user.id, `Refund of voided expense #${expense.id}`, amount, expense.id]
-        );
-      }
+      await rebuildSessionCollection(client, expense.session_id);
     }
 
     // 6. Audit log — inside the same transaction.

@@ -68,11 +68,11 @@ const refreshCookieOptions = (req, expiresAt = null) => {
   const isHttps =
     env.IS_PROD ||
     req.secure === true ||
-    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+      req.protocol === 'https';
   return {
     httpOnly: true,
     secure:   isHttps,
-    sameSite: isHttps ? 'none' : 'lax',
+    sameSite: isHttps ? env.REFRESH_COOKIE_SAME_SITE : 'lax',
     path:     '/api/auth',
     ...(expiresAt ? { expires: expiresAt } : {}),
   };

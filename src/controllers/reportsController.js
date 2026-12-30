@@ -15,28 +15,6 @@ const { closeSessionTx, storeBalance } = require('../utils/registerLedger');
 // cash collection, NOT a business expense. It must never be counted as an expense.
 const SWEEP_DESC_PREFIX = 'Automatic Daily Cash Collection%';
 
-let visitTableChecked = false;
-const ensureVisitCheckinsTable = async (client = db) => {
-  if (visitTableChecked) return;
-  try {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS customer_visit_checkins (
-        id          SERIAL       PRIMARY KEY,
-        customer_id INT          NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-        store_id    INT          REFERENCES stores(id) ON DELETE SET NULL,
-        cashier_id  INT          REFERENCES users(id) ON DELETE SET NULL,
-        purpose     VARCHAR(60)  NOT NULL DEFAULT 'inquiry',
-        note        TEXT,
-        visited_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS idx_visit_checkins_customer
-        ON customer_visit_checkins(customer_id, visited_at DESC);
-    `);
-    visitTableChecked = true;
-  } catch (err) {
-    // Ignore DDL permission issues on read-only connections
-  }
-};
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -89,7 +67,6 @@ const listMonthsInRange = (from, to) => {
  *                    are never double-counted).
  */
 const getNetAdjustments = async (from, to, storeId = null) => {
-  await ensurePayrollSchema(db);
 
   const cardPromise = db.query(
     `SELECT COALESCE(SUM(p.amount), 0) AS total
@@ -302,7 +279,6 @@ const getBasketMetrics = async (from, to, { storeId = null, cashierId = null, pt
  * Customer traffic, walk-in check-in & conversion analytics across [from, to].
  */
 const getCustomerTrafficMetrics = async (from, to, { storeId = null, cashierId = null } = {}) => {
-  await ensureVisitCheckinsTable();
 
   const [visitRes, newCustRes, bonusRes, purposeRes] = await Promise.all([
     db.query(
@@ -470,7 +446,6 @@ const validateReportDate = (raw) => {
 
 // Fetches per-session extra commissions & bonuses (App install, New CRM Client, Daily Storm > 25,000 DA, Punctuality)
 const {
-  ensurePayrollSchema,
   PAYROLL_SQL,
   STAFF_PAYROLL_SQL,
   shapePayroll,
@@ -479,7 +454,6 @@ const {
 } = require('./advancesController');
 const loadSessionAppCommissions = async (sessionIds, client = db) => {
   if (!sessionIds || sessionIds.length === 0) return new Map();
-  await ensurePayrollSchema(client);
   const { rows } = await client.query(
     `SELECT cs.id AS session_id,
             COALESCE(sim.app_installs, 0)::int AS app_installs,
@@ -665,7 +639,6 @@ const decorate = (row, ptVal = 1) => {
 // ─── GET /api/reports/preview?date=YYYY-MM-DD ───────────────────────────────
 
 const previewDailyReport = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema();
   const date = validateReportDate(req.query.date || todayStr());
   const ptVal = await getPtVal();
 
@@ -770,7 +743,6 @@ const previewDailyReport = asyncHandler(async (req, res) => {
 // ─── POST /api/reports/generate ──────────────────────────────────────────────
 
 const generateDailyReport = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema();
   const date = validateReportDate(req.body.date || todayStr());
   const ptVal = await getPtVal();
 
@@ -1557,7 +1529,6 @@ const exportReportCsv = asyncHandler(async (req, res) => {
 // ─── GET /api/reports/monthly ───────────────────────────────────────────────
 
 const getMonthlySummary = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema();
   const ptVal = await getPtVal();
 
   const fromD = req.query.from ? parseDate(req.query.from, 'from') : null;
@@ -1721,7 +1692,6 @@ const getTopRollup = asyncHandler(async (req, res) => {
 // ─── GET /api/reports/cashier/:id ───────────────────────────────────────────
 
 const getCashierHistory = asyncHandler(async (req, res) => {
-  await ensurePayrollSchema();
   const cashierId = parseId(req.params.id);
   const today = todayStr();
   const defaultFrom = (() => { const d = new Date(); d.setMonth(d.getMonth() - 3); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();

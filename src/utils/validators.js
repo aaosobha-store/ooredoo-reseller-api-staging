@@ -30,8 +30,8 @@ const requireFields = (obj, fields) => {
  * @returns {number}
  */
 const parsePositiveNumber = (value, fieldName, allowZero = false) => {
-  const n = Number(value);
-  if (Number.isNaN(n) || (allowZero ? n < 0 : n <= 0)) {
+  const n = validateAmount(value, { fieldName });
+  if (!allowZero && n === 0) {
     throw AppError.badRequest(
       `"${fieldName}" must be a ${allowZero ? 'non-negative' : 'positive'} number.`,
       'VALIDATION_ERROR'
@@ -48,8 +48,8 @@ const parsePositiveNumber = (value, fieldName, allowZero = false) => {
  * @returns {number}
  */
 const parsePositiveInt = (value, fieldName, allowZero = false) => {
-  const n = parseInt(value, 10);
-  if (Number.isNaN(n) || (allowZero ? n < 0 : n <= 0)) {
+  const n = validateAmount(value, { fieldName, decimals_allowed: 0, max: 2147483647 });
+  if (!allowZero && n === 0) {
     throw AppError.badRequest(
       `"${fieldName}" must be a ${allowZero ? 'non-negative' : 'positive'} integer.`,
       'VALIDATION_ERROR'
@@ -65,8 +65,8 @@ const parsePositiveInt = (value, fieldName, allowZero = false) => {
  * @returns {number}
  */
 const parseId = (value, paramName = 'id') => {
-  const n = parseInt(value, 10);
-  if (Number.isNaN(n) || n <= 0) {
+  const n = Number(value);
+  if (!['string', 'number'].includes(typeof value) || !/^[1-9]\d*$/.test(String(value)) || !Number.isSafeInteger(n) || n > 2147483647) {
     throw AppError.notFound(`Invalid ${paramName}.`);
   }
   return n;
@@ -221,8 +221,8 @@ const validateCustomerFields = (fields = {}) => {
  */
 const validateAmount = (value, opts = {}) => {
   const {
-    min,
-    max,
+    min = 0,
+    max = 9999999999.99,
     decimals_allowed = 2,
     fieldName = 'amount',
   } = opts;
@@ -232,7 +232,7 @@ const validateAmount = (value, opts = {}) => {
   }
 
   // Booleans coerce to 0/1 via Number(), so reject explicitly.
-  if (typeof value === 'boolean') {
+  if (!['number', 'string'].includes(typeof value)) {
     throw AppError.badRequest(`"${fieldName}" must be a finite number.`, 'VALIDATION_ERROR');
   }
 

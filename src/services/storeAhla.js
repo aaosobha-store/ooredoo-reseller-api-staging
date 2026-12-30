@@ -5,7 +5,7 @@ const https = require('node:https');
 const { randomUUID } = require('node:crypto');
 const db = require('../config/db');
 const { decryptSecret } = require('../utils/mfa');
-const { parseOoredooResponse } = require('./Ooredooparser');
+const { parseOoredooResponse, createFlowTracker, flowToTransaction } = require('./Ooredooparser');
 const AppError = require('../utils/AppError');
 
 const starts = new Set(['*580#', '*585#']);
@@ -76,7 +76,7 @@ function createDispatcher(provider = liveProvider) {
     const now = Date.now();
     for (const [phone, state] of lines) if (!state.inFlight && state.expires <= now) lines.delete(phone);
   }
-  async function prepare(user, body) {
+  async function prepare(user, body, operationKey = null) {
     if (!user.storeId || user.role !== 'cashier') throw AppError.forbidden('An active cashier store is required.');
     const payload = validate(body);
     const { rows: [row] } = await db.query('SELECT ahla_credentials_enc FROM stores WHERE id=$1 AND is_active', [user.storeId]);
@@ -85,7 +85,9 @@ function createDispatcher(provider = liveProvider) {
     const credentials = JSON.parse(decryptSecret(encrypted));
     const key = credentials.phone;
 
-    return async () => {
+    const { rows: [shift] } = await db.query("SELECT id FROM cashier_sessions WHERE cashier_id=$1 AND store_id=$2 AND status='open'", [user.id,user.storeId]);
+    if (!shift) throw AppError.conflict('Open a shift before using Ahla.', 'NO_OPEN_SESSION');
+    const execute = async () => {
       const now = Date.now();
       expireLines();
       const prior = lines.get(key);
@@ -98,7 +100,7 @@ function createDispatcher(provider = liveProvider) {
       }
       const msg = continuing ? stepInput(prior, payload.msg, credentials.pin) : payload.msg;
       const state = continuing ? prior : {
-        handle: randomUUID(), userId: user.id, storeId: user.storeId, encrypted, expires: now + 65000,
+        tracker: createFlowTracker(), handle: randomUUID(), userId: user.id, storeId: user.storeId, encrypted, expires: now + 65000,
       };
       state.inFlight = true;
       lines.set(key,state);
@@ -110,6 +112,13 @@ function createDispatcher(provider = liveProvider) {
         });
         const data = publicReply(reply,state.handle,credentials,continuing && state.promptType === 'pin');
         const parsed = parseOoredooResponse(reply);
+        const flow = state.tracker.record({request: { ...payload, msg: continuing && state.promptType === 'pin' ? '' : payload.msg }, response: data,
+          choice: continuing ? state.options?.find(option => option.id === payload.msg) : undefined });
+        const transaction = parsed.ended && parsed.ok ? flowToTransaction(flow) : null;
+        if (transaction && transaction.amount != null && Number(transaction.amount) > 0) {
+          data.pending_recharge_id = state.handle;
+          await require('./pendingRecharges').record(user, shift.id, state.handle, transaction, operationKey, {status:200,data});
+        }
         if (parsed.ok && parsed.continues) Object.assign(state,{
           providerSession: parsed.sessionId, promptType: parsed.promptType, options: parsed.options,
           expires: Date.now() + 65000, inFlight: false,
@@ -121,6 +130,8 @@ function createDispatcher(provider = liveProvider) {
         throw new Error('Ahla provider confirmation pending');
       }
     };
+    execute.sessionId = shift.id;
+    return execute;
   }
 
   prepare.readBalance = async storeId => {

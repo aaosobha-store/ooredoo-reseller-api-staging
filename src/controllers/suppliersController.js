@@ -1,3 +1,4 @@
+const operations = require('../services/operations');
 'use strict';
 
 const db = require('../config/db');
@@ -112,7 +113,7 @@ const addPayment = asyncHandler(async (req, res) => {
   if (amountC <= 0) throw AppError.badRequest('amount must be greater than zero.', 'VALIDATION_ERROR');
   const purchaseId = b.purchase_id ? inv.int(b.purchase_id, 'purchase_id') : null;
   const method = ['cash', 'bank', 'cheque', 'other'].includes(b.method) ? b.method : 'cash';
-  const row = await inv.tx(async (c) => {
+  const row = await operations.transact(req, 'supplier-payment', async (c) => {
     if (purchaseId) {
       const { rows } = await c.query('SELECT supplier_id, grand_total, status FROM purchases WHERE id = $1 FOR UPDATE', [purchaseId]);
       if (!rows[0] || rows[0].supplier_id !== supplierId) throw AppError.badRequest('Purchase not found for this supplier.', 'VALIDATION_ERROR');

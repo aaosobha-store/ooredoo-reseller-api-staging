@@ -138,35 +138,6 @@ const SESSION_CALC_CTE = `
  * Never multiplies rows across tables, deducts loyalty point discounts, card payments,
  * expenses, debts, and advances, adds debt repayments, and includes app install commissions.
  */
-let liveTotalsSchemaReady = false;
-const ensureLiveTotalsSchema = async () => {
-  if (liveTotalsSchemaReady) return;
-  try {
-    await db.query(`
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS shift_mode VARCHAR(20) NOT NULL DEFAULT 'regular';
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS covered_cashier_id INT REFERENCES users(id) ON DELETE SET NULL;
-      ALTER TABLE cashier_sessions ADD COLUMN IF NOT EXISTS shift_start_override VARCHAR(5);
-      CREATE TABLE IF NOT EXISTS payroll_settings_history (
-        id SERIAL PRIMARY KEY,
-        effective_from DATE NOT NULL,
-        sim_commission NUMERIC(12,2) NOT NULL DEFAULT 50,
-        app_install_commission NUMERIC(12,2) NOT NULL DEFAULT 25,
-        new_client_commission NUMERIC(12,2) NOT NULL DEFAULT 25,
-        daily_storm_threshold NUMERIC(12,2) NOT NULL DEFAULT 25000,
-        daily_storm_bonus NUMERIC(12,2) NOT NULL DEFAULT 100,
-        punctuality_daily_bonus NUMERIC(12,2) NOT NULL DEFAULT 35,
-        punctuality_grace_minutes NUMERIC(12,2) NOT NULL DEFAULT 15,
-        looks_bonus NUMERIC(12,2) NOT NULL DEFAULT 0,
-        top_storm_bonus NUMERIC(12,2) NOT NULL DEFAULT 1000,
-        absence_day_penalty NUMERIC(12,2) NOT NULL DEFAULT 0,
-        insurance_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
-        created_by INT,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-    liveTotalsSchemaReady = true;
-  } catch (_) {}
-};
 
 const getLiveSessionTotals = async (client, { sessionId = null, storeId = null, onlyOpen = false } = {}) => {
   const params = [];
@@ -186,7 +157,6 @@ const getLiveSessionTotals = async (client, { sessionId = null, storeId = null, 
 
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
-  await ensureLiveTotalsSchema();
 
   const { rows } = await client.query(
     `WITH lpt AS (
@@ -623,6 +593,9 @@ const rebuildSessionCollection = async (client, sessionId, { allowOverdraw = fal
  * @param {number|null} closingCash cash really counted in the drawer (null = not counted)
  */
 const closeSessionTx = async (client, sessionId, userId, { closingCash = null } = {}) => {
+  const locked = await client.query("SELECT id FROM cashier_sessions WHERE id=$1 AND status='open' FOR UPDATE", [sessionId]);
+  if (!locked.rows.length) return null;
+  await require('../services/pendingRecharges').assertSettled(client, sessionId);
   const totals = await getLiveSessionTotals(client, { sessionId });
   const expected = totals[0] ? parseFloat(totals[0].expected_register_cash) || 0 : 0;
   const discrepancy = closingCash !== null ? Math.round((closingCash - expected) * 100) / 100 : null;

@@ -38,6 +38,7 @@ for (const [route, file] of Object.entries({
   products: 'products', customers: 'customers', sales: 'sales', users: 'users', auth: 'auth', inventory: 'inventory',
   advances: 'advances', reports: 'reports', 'customer-validation': 'customerValidation', stores: 'store', sessions: 'sessions',
   purchases: 'purchases', settings: 'settings', finances:'finances',
+  'finances/expenses': 'expenses', 'card-payments': 'cardPayments',
 })) app.use('/api/' + route, require('../src/routes/' + file + 'Routes'));
 app.use(errorHandler);
 
@@ -421,6 +422,8 @@ test('Ahla uses each store account and server PIN while keeping sessions and ret
   const start = {service_code:'*580#',session_id:'',msg:'1'};
   await send(cashier,start).expect(409);
   for (const [user,suffix,pin] of [[cashier,'21','0012'],[other,'22','0098']]) {
+    await fixtures.query(`INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash)
+      SELECT $1,$2,0 WHERE NOT EXISTS(SELECT 1 FROM cashier_sessions WHERE cashier_id=$1 AND status='open')`, [user.id,user.store_id]);
     await fixtures.query('UPDATE stores SET ahla_credentials_enc=$1 WHERE id=$2',
       [encryptSecret(JSON.stringify({phone:'+2135550000'+suffix,password:'stage-ahla-0123456789abcdef:'+pin,pin})),user.store_id]);
   }
@@ -442,6 +445,8 @@ test('Ahla uses each store account and server PIN while keeping sessions and ret
   assert.match(JSON.stringify(finish.body),/fixture 21/);
   assert.match(JSON.stringify(finishOther.body),/fixture 22/);
   assert.equal(charges-previous,4);
+  const otherShift = await one("SELECT id FROM cashier_sessions WHERE cashier_id=$1 AND status='open'", [other.id]);
+  await call(other,'post','/sessions/'+otherShift.id+'/close').send({closing_cash:0}).expect(200);
 });
 
 test('Ahla balance sync and daily reconciliation isolate observations and activity by store', async () => {
@@ -544,4 +549,79 @@ test('store listings isolate availability and pricing, and checkout snapshots st
   await call(storeAdmin,'put',listing).send({...terms,price:225,is_active:false}).expect(200);
   await buy().expect(404);
   assert.equal((await call(adminA,'get','/products/'+id).expect(200)).body.data.is_active,true);
+});
+
+
+test('malformed financial inputs cannot poison an open shift', async () => {
+  for (const value of ['text','Infinity',-1,1e20,true,[],{}]) {
+    await call(cashier,'post','/sales/batch').set('Idempotency-Key',randomUUID())
+      .send({session_id:shift.id,items:[{type:'storm',amount:50,discount_amount:value}]}).expect(400);
+    await call(cashier,'post','/sessions/'+shift.id+'/close').send({closing_cash:value}).expect(400);
+  }
+  assert.equal((await one('SELECT status FROM cashier_sessions WHERE id=$1',[shift.id])).status,'open');
+  await assert.rejects(fixtures.query("UPDATE cashier_sessions SET closing_cash='NaN'::numeric WHERE id=$1",[shift.id]),{code:'23514'});
+});
+
+test('expense retries create one row and reject mismatched payloads', async () => {
+  const admin = await actor('expense-head','admin',null);
+  await fixtures.query("INSERT INTO register_ledger(store_id,user_id,source,direction,entry_date,total_amount,created_by,description) VALUES($1,$2,'manual','in',CURRENT_DATE,1000,$2,'Synthetic opening cash')",[cashier.store_id,admin.id]);
+  const key=randomUUID();
+  const body={store_id:cashier.store_id,amount:10,category:'other',description:'Synthetic paper'};
+  const send=payload=>call(admin,'post','/finances/expenses').set('Idempotency-Key',key).send(payload);
+  const results=await Promise.all([send(body),send(body)]);
+  assert.deepEqual(results.map(r=>r.status),[201,201]);
+  assert.equal(results[0].body.data.id,results[1].body.data.id);
+  await send({...body,amount:11}).expect(409);
+  await call(storeAdmin,'post','/finances/expenses').set('Idempotency-Key',randomUUID()).send(body).expect(403);
+  await call(cashier,'get','/sales/operations/'+key).expect(404);
+});
+
+test('voiding a closed-shift sale rebuilds its collection and records an audit', async () => {
+  const admin = await actor('void-head','admin',null);
+  const employee=await actor('void-case','cashier',cashier.store_id);
+  const session=await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[employee.id,employee.store_id]);
+  const sale=await one('INSERT INTO session_storm_entries(session_id,amount) VALUES($1,500) RETURNING id',[session.id]);
+  await call(employee,'post','/sessions/'+session.id+'/close').send({closing_cash:500}).expect(200);
+  await call(employee,'post','/sales/storm/'+sale.id+'/void').send({reason:'Correction'}).expect(403);
+  await call(admin,'post','/sales/storm/'+sale.id+'/void').send({reason:'Correction'}).expect(200);
+  const row=await one("SELECT total_amount FROM register_ledger WHERE session_id=$1 AND source='session' AND NOT is_voided",[session.id]);
+  assert.equal(Number(row.total_amount),0);
+  assert.ok(await one("SELECT id FROM audit_logs WHERE table_name='session_storm_entries' AND record_id=$1 AND action='VOID'",[sale.id]));
+});
+
+test('closed-shift expense reversal never adds a second cash refund', async () => {
+  const admin = await actor('rebuild-head','admin',null);
+  const employee=await actor('expense-case','cashier',cashier.store_id);
+  const session=await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[employee.id,employee.store_id]);
+  await fixtures.query('INSERT INTO session_storm_entries(session_id,amount) VALUES($1,500)',[session.id]);
+  const expense=await one("INSERT INTO register_expenses(store_id,session_id,amount,expense_date,description,category,created_by) VALUES($1,$2,50,CURRENT_DATE,'Synthetic expense','other',$3) RETURNING id",[employee.store_id,session.id,employee.id]);
+  await call(employee,'post','/sessions/'+session.id+'/close').send({closing_cash:450}).expect(200);
+  await call(admin,'post','/finances/expenses/'+expense.id+'/void').send({reason:'Correction'}).expect(200);
+  const {rebuildSessionCollection}=require('../src/utils/registerLedger');
+  await db.asUser({id:admin.id,role:'admin',isSuperuser:true},()=>db.withTransaction(c=>rebuildSessionCollection(c,session.id)));
+  const rows=(await fixtures.query("SELECT total_amount FROM register_ledger WHERE session_id=$1 AND source='session' AND NOT is_voided",[session.id])).rows;
+  assert.equal(rows.length,1);assert.equal(Number(rows[0].total_amount),500);
+  assert.equal((await one("SELECT count(*)::int AS n FROM register_ledger WHERE expense_id=$1 AND direction='in'",[expense.id])).n,0);
+});
+
+test('confirmed recharge survives browser loss and is consumed once with checkout', async () => {
+  const employee=await actor('recharge-case','cashier',other.store_id);
+  const session=await one('INSERT INTO cashier_sessions(cashier_id,store_id,opening_cash) VALUES($1,$2,0) RETURNING id',[employee.id,employee.store_id]);
+  const previous=storeAhla.prepare;
+  storeAhla.prepare=storeAhla.createDispatcher({login:async()=>({}),dispatch:async()=>({code:0,data:{nb_session_id:'1',session_continue:0,text:[['','Recharge de l abonne 0555000011 de 100 Dinar operation: 123456']]}})});
+  let pending;
+  try {
+    const result=await call(employee,'post','/sales/proxy/nbservice').set('Idempotency-Key',randomUUID()).send({service_code:'*580#',session_id:'',msg:'1'}).expect(200);
+    pending=result.body.pending_recharge_id;assert.ok(pending);
+  } finally {storeAhla.prepare=previous;}
+  const list=await call(employee,'get','/sales/pending-recharges').expect(200);
+  assert.ok(list.body.data.some(row=>row.id===pending));
+  const foreign=await call(cashier,'get','/sales/pending-recharges').expect(200);
+  assert.ok(!foreign.body.data.some(row=>row.id===pending));
+  await call(employee,'post','/sessions/'+session.id+'/close').send({closing_cash:0}).expect(409);
+  const body={session_id:session.id,items:[{type:'storm',amount:100,pending_recharge_id:pending}]};
+  await call(employee,'post','/sales/batch').set('Idempotency-Key',randomUUID()).send({...body,items:[{...body.items[0],amount:90}]}).expect(400);
+  await call(employee,'post','/sales/batch').set('Idempotency-Key',randomUUID()).send(body).expect(201);
+  await call(employee,'post','/sales/batch').set('Idempotency-Key',randomUUID()).send(body).expect(409);
+  await call(employee,'post','/sessions/'+session.id+'/close').send({closing_cash:100}).expect(200);
 });

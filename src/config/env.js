@@ -33,7 +33,11 @@ const requiredHex = (key, bytes) => {
   return value;
 };
 
+const refreshCookieSameSite = process.env.REFRESH_COOKIE_SAME_SITE || 'none';
+if (!['none', 'lax', 'strict'].includes(refreshCookieSameSite)) throw new Error('Invalid REFRESH_COOKIE_SAME_SITE');
+
 module.exports = {
+  REFRESH_COOKIE_SAME_SITE: refreshCookieSameSite,
   NODE_ENV:               process.env.NODE_ENV || 'development',
   PORT:                   optionalInt('PORT', 3001),
   IS_PROD:                process.env.NODE_ENV === 'production',

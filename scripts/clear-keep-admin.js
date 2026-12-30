@@ -8,6 +8,7 @@
  */
 
 const { Pool } = require('pg');
+const { assertDisposableDatabase, adminPassword } = require('./database-safety');
 
 try {
   require('fs').readFileSync('.env', 'utf8')
@@ -17,6 +18,8 @@ try {
       if (k && r.length && !process.env[k.trim()]) process.env[k.trim()] = r.join('=').trim();
     });
 } catch {}
+
+assertDisposableDatabase();
 
 const pool = new Pool({
   host:     process.env.DB_HOST,

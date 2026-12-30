@@ -5,3 +5,9 @@ ooredoo-pos-client/node_modules
 ooredoo-pos-client/dist
 *.log
 .git
+
+scripts/
+src/logs/
+security-fixs/
+SECURITY_AUDIT.md
+tests/

@@ -4,6 +4,7 @@ const db = require('../config/db');
 const AppError = require('../utils/AppError');
 const { asyncHandler, sendCreated, sendSuccess } = require('../utils/asyncHandler');
 const { audit } = require('../utils/audit');
+const { rebuildSessionCollection } = require('../utils/registerLedger');
 const { requireFields, parseId, parsePositiveNumber, validateAmount, validateVoidReason } = require('../utils/validators');
 const storeAhla = require('../services/storeAhla');
 const operations = require('../services/operations');
@@ -23,7 +24,7 @@ async function getStoreSaleProduct(client, productId, storeId) {
 
 const resolveActiveSession = async (sessionId, cashierId, client = db, storeId = null) => {
   const { rows } = await client.query(`SELECT cs.* FROM cashier_sessions cs WHERE cs.id = $1 AND cs.cashier_id = $2
-    AND ($3::int IS NULL OR cs.store_id=$3)`, [sessionId, cashierId, storeId]);
+    AND ($3::int IS NULL OR cs.store_id=$3) FOR UPDATE`, [sessionId, cashierId, storeId]);
   if (!rows[0]) throw AppError.notFound('Session not found.');
   if (rows[0].status !== 'open') throw AppError.conflict('Cannot add sales to a closed session.', 'SESSION_CLOSED');
   return rows[0];
@@ -153,8 +154,8 @@ const recordSimSale = asyncHandler(async (req, res) => {
   const offerId = parseId(req.body.offer_id, 'offer_id');
   const appInstalled = req.body.my_ooredoo_app_installed === true || req.body.my_ooredoo_app_installed === 'true';
   const customerId = req.body.customer_id ? parseId(req.body.customer_id, 'customer_id') : null;
-  const discountAmount = req.body.discount_amount ? parseFloat(req.body.discount_amount) : 0;
-  const requestedPointsToRedeem = req.body.points_redeemed ? parseFloat(req.body.points_redeemed) : 0;
+  const discountAmount = validateAmount(req.body.discount_amount === undefined ? 0 : req.body.discount_amount, { fieldName: 'discount_amount' });
+  const requestedPointsToRedeem = validateAmount(req.body.points_redeemed === undefined ? 0 : req.body.points_redeemed, { fieldName: 'points_redeemed' });
 
   if (discountAmount < 0) throw AppError.badRequest('Discount cannot be negative.');
 
@@ -238,7 +239,7 @@ const recordStormEntry = asyncHandler(async (req, res) => {
   requireFields(req.body, ['session_id', 'amount']);
   const sessionId = parseId(req.body.session_id, 'session_id');
   const amount = parsePositiveNumber(req.body.amount, 'amount');
-  const requestedPointsToRedeem = req.body.points_redeemed ? parseFloat(req.body.points_redeemed) : 0;
+  const requestedPointsToRedeem = validateAmount(req.body.points_redeemed === undefined ? 0 : req.body.points_redeemed, { fieldName: 'points_redeemed' });
   const customerId = req.body.customer_id ? parseId(req.body.customer_id, 'customer_id') : null;
   const note = req.body.note ? String(req.body.note).trim().slice(0, 500) : (req.body.phone_number ? req.body.phone_number : null);
   const isPopNumber = req.body.is_pop_number === true || req.body.is_pop_number === 'true';
@@ -252,7 +253,7 @@ const recordStormEntry = asyncHandler(async (req, res) => {
   if (clientType && !customerId) throw AppError.badRequest('A customer phone number is required to set the client type.', 'CUSTOMER_REQUIRED');
   if (clientType === 'corporate' && !/^[A-Za-z0-9._\-\/]{1,30}$/.test(custCode)) throw AppError.badRequest('Enter the corporate client custcode (letters, digits, - _ . / only, max 30 characters).', 'INVALID_CUST_CODE');
 
-  const discountAmount = req.body.discount_amount ? parseFloat(req.body.discount_amount) : 0;
+  const discountAmount = validateAmount(req.body.discount_amount === undefined ? 0 : req.body.discount_amount, { fieldName: 'discount_amount' });
   if (discountAmount < 0) throw AppError.badRequest('Discount cannot be negative.');
   const isSimSwap = req.body.is_sim_swap === true || req.body.is_sim_swap === 'true';
 
@@ -334,9 +335,9 @@ const recordAccessorySale = asyncHandler(async (req, res) => {
   const sessionId = parseId(req.body.session_id, 'session_id');
   const productId = parseId(req.body.product_id, 'product_id');
   const customerId = req.body.customer_id ? parseId(req.body.customer_id, 'customer_id') : null;
-  const requestedPointsToRedeem = req.body.points_redeemed ? parseFloat(req.body.points_redeemed) : 0;
+  const requestedPointsToRedeem = validateAmount(req.body.points_redeemed === undefined ? 0 : req.body.points_redeemed, { fieldName: 'points_redeemed' });
 
-  const discountAmount = req.body.discount_amount ? parseFloat(req.body.discount_amount) : 0;
+  const discountAmount = validateAmount(req.body.discount_amount === undefined ? 0 : req.body.discount_amount, { fieldName: 'discount_amount' });
   if (discountAmount < 0) throw AppError.badRequest('Discount cannot be negative.');
 
   const result = await db.withTransaction(async (client) => {
@@ -409,7 +410,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
   }
 
   const customerId = req.body.customer_id ? parseId(req.body.customer_id, 'customer_id') : null;
-  const totalRequestedPoints = req.body.points_redeemed ? Math.max(0, parseFloat(req.body.points_redeemed) || 0) : 0;
+  const totalRequestedPoints = validateAmount(req.body.points_redeemed === undefined ? 0 : req.body.points_redeemed, { fieldName: 'points_redeemed' });
   if ((customerId || totalRequestedPoints) && !req.user.storeId) {
     throw AppError.badRequest('Select the checkout store for customer-linked sales.', 'STORE_REQUIRED');
   }
@@ -421,6 +422,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
     if (operation.replay) return operation.replay;
     const session = await resolveActiveSession(sessionId, req.user.id, client, req.user.storeId);
     const storeId = session.store_id;
+    await require('../services/pendingRecharges').consume(client, req, session, rawItems);
 
     const { rows: sRows } = await client.query('SELECT key, value FROM store_loyalty_settings WHERE store_id=$1', [storeId]);
     const loyaltySettings = sRows.reduce((acc, row) => ({ ...acc, [row.key]: parseFloat(row.value) }), {});
@@ -478,7 +480,7 @@ const recordBatchSale = asyncHandler(async (req, res) => {
         throw AppError.badRequest(`items[${idx}].type must be "sim", "storm", or "accessory".`, 'VALIDATION_ERROR');
       }
 
-      const discountAmount = item.discount_amount ? parseFloat(item.discount_amount) : 0;
+      const discountAmount = validateAmount(item.discount_amount === undefined ? 0 : item.discount_amount, { fieldName: 'discount_amount' });
       if (discountAmount < 0 || Number.isNaN(discountAmount)) {
         throw AppError.badRequest('Discount cannot be negative.');
       }
@@ -855,7 +857,7 @@ const recordDebt = asyncHandler(async (req, res) => {
   const amount = validateAmount(req.body.amount, { min: 0.01, max: 9999999999.99, decimals_allowed: 2, fieldName: 'amount' });
   const description = req.body.description ? String(req.body.description).trim().slice(0, 1000) : null;
 
-  const result = await db.withTransaction(async (client) => {
+  const result = await operations.transact(req, 'debt', async (client) => {
     const session = await resolveActiveSession(sessionId, req.user.id, client);
     let customer = null;
     if (rawCustomerId) {
@@ -902,7 +904,7 @@ const recordDebtRepayment = asyncHandler(async (req, res) => {
   const amount = validateAmount(req.body.amount, { min: 0.01, max: 9999999999.99, decimals_allowed: 2, fieldName: 'amount' });
   const description = req.body.description ? String(req.body.description).trim().slice(0, 1000) : null;
 
-  const result = await db.withTransaction(async (client) => {
+  const result = await operations.transact(req, 'debt-repayment', async (client) => {
     const session = await resolveActiveSession(sessionId, req.user.id, client);
 
     const { rows: cRows } = await client.query(
@@ -1039,7 +1041,7 @@ const voidTransaction = asyncHandler(async (req, res) => {
 
   await db.withTransaction(async (client) => {
     const { rows } = await client.query(
-      `SELECT t.*, cs.cashier_id, u.store_id 
+      `SELECT t.*, cs.cashier_id, cs.store_id, cs.status AS session_status
        FROM ${table} t 
        JOIN cashier_sessions cs ON cs.id = t.session_id 
        JOIN users u ON u.id = cs.cashier_id 
@@ -1048,6 +1050,10 @@ const voidTransaction = asyncHandler(async (req, res) => {
     );
     const row = rows[0];
     if (!row) throw AppError.notFound('Transaction not found.');
+    if ((req.user.storeId && row.store_id !== req.user.storeId) ||
+        (req.user.role !== 'admin' && (row.cashier_id !== req.user.id || row.session_status !== 'open'))) {
+      throw AppError.forbidden('Only your own open shift can be changed.');
+    }
     if (row.is_voided) throw AppError.conflict('Transaction is already voided.', 'ALREADY_VOIDED');
 
     await client.query(`UPDATE ${table} SET is_voided = TRUE, voided_at = NOW(), voided_by = $1, void_reason = $2 WHERE id = $3`, [req.user.id, reason, transactionId]);
@@ -1103,6 +1109,11 @@ const voidTransaction = asyncHandler(async (req, res) => {
         }
       }
     }
+    await rebuildSessionCollection(client, row.session_id);
+    await client.query(
+      `INSERT INTO audit_logs(user_id, action, table_name, record_id, new_values, ip_address)
+       VALUES ($1,'VOID',$2,$3,$4::jsonb,$5::inet)`,
+      [req.user.id, table, transactionId, JSON.stringify({is_voided:true,reason,session_id:row.session_id}), req.clientIp || null]);
   });
 
   sendSuccess(res, null, 200, 'Transaction voided.');
@@ -1110,8 +1121,9 @@ const voidTransaction = asyncHandler(async (req, res) => {
 
 const proxyNbservice = asyncHandler(async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  const dispatch = await storeAhla.prepare(req.user, req.body);
-  const operation = await operations.claim(db, req, 'ussd');
+  const dispatch = await storeAhla.prepare(req.user, req.body, req.get('Idempotency-Key'));
+  req.operationSessionId = dispatch.sessionId;
+  const operation = await db.withTransaction(client => operations.claim(client, req, 'ussd'));
   if (operation?.replay) return res.status(operation.replay.status).json(operation.replay.data);
   let response;
   try {

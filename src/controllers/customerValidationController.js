@@ -161,6 +161,7 @@ const getAlerts = asyncHandler(async (req, res) => {
         ...r,
         commission_amount: parseFloat(r.commission_amount) || 25,
       })),
+      pending_discounts: require('./discountController').pendingRequests(),
       pending_corrections_list: corrRows,
       pending_product_requests: prodReqRows,
       low_sim_stock_alerts: lowSimStockAlerts,
