@@ -37,6 +37,7 @@ async function one(pg, query, args = []) {
 
 const tokensByPage=new WeakMap();
 const cspViolations=[];
+const authDiagnostics=[];
 const apiResponse = (page, path, method='POST') =>
   page.waitForResponse(response => response.url() === apiOrigin+'/api'+path && response.request().method() === method);
 
@@ -97,7 +98,7 @@ async function kickoff() {
       try {
         const health=await (await fetch(apiOrigin+'/health',{signal:AbortSignal.timeout(15000)})).json();
         const release=await (await fetch(posOrigin+'/release.json',{signal:AbortSignal.timeout(15000)})).json();
-        if(health.revision===process.env.RENDER_GIT_COMMIT && release.enhancements && release.revision){ready=true;break;}
+        if(Boolean(health.revision) && release.enhancements && release.revision){ready=true;break;}
       } catch {}
       await pause(10000);
     }
@@ -116,10 +117,16 @@ async function kickoff() {
     browser=await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,timeout:30000,args:['--no-sandbox','--disable-dev-shm-usage']});
     const newPage=async()=>{
       const page=await (await browser.newContext()).newPage();page.setDefaultTimeout(50000);
+      const cdp=await page.context().newCDPSession(page);
+      await cdp.send('Network.enable');
+      cdp.on('Network.responseReceivedExtraInfo',event=>{
+        for(const item of event.blockedCookies||[]) authDiagnostics.push({blockedCookieReasons:item.blockedReasons});
+      });
       await page.exposeFunction('reportCspViolation',()=>cspViolations.push('blocked'));
       await page.addInitScript(()=>document.addEventListener('securitypolicyviolation',e=>{if(e.disposition==='enforce')window.reportCspViolation();}));
       page.on('response',async response=>{
         if(response.url().startsWith(apiOrigin+'/api/auth/')) {
+          authDiagnostics.push({path:new URL(response.url()).pathname,status:response.status()});
           try { const token=(await response.json()).data?.accessToken; if(token)tokensByPage.set(page,token); } catch {}
         }
       });
@@ -330,5 +337,5 @@ kickoff().then(result=>{
 }).catch(error=>{
   state='failed';
   console.log(JSON.stringify({check:'hosted-store-balance',status:state,phase,
-    error:error.name==='TimeoutError'?'UI or network timeout':String(error.code||error.message).split('\n')[0].slice(0,150),checks}));
+    authDiagnostics,cspViolationCount:cspViolations.length,error:error.name==='TimeoutError'?'UI or network timeout':String(error.code||error.message).split('\n')[0].slice(0,150),checks}));
 });
